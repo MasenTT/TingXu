@@ -1,0 +1,5 @@
+<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="cn.tingxu.lab.devicecheck" android:versionCode="2" android:versionName="1.0">
+  <uses-sdk android:minSdkVersion="28" android:targetSdkVersion="36"/>
+  <application android:label="听叙设备自测" android:testOnly="true" android:allowBackup="false"/>
+  <instrumentation android:name=".RealDevice" android:targetPackage="cn.tingxu.lab" android:label="听叙真机测试"/>
+</manifest>

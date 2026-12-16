@@ -1,0 +1,15 @@
+build/
+models/
+vendor/arm64/
+*.ses
+*.pcm
+*.keystore
+*.jks
+__pycache__/
+
+.DS_Store
+*.apk
+*.idsig
+*.pem
+*.key
+.env

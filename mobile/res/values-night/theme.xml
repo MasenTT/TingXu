@@ -1,0 +1,12 @@
+<resources>
+    <style name="TingXu" parent="@android:style/Theme.Material.NoActionBar">
+        <item name="android:windowBackground">#101114</item>
+        <item name="android:colorAccent">#9FB8FF</item>
+        <item name="android:colorControlActivated">#9FB8FF</item>
+        <item name="android:windowLightStatusBar">false</item>
+        <item name="android:windowLightNavigationBar">false</item>
+        <item name="android:statusBarColor">#101114</item>
+        <item name="android:navigationBarColor">#101114</item>
+        <item name="android:forceDarkAllowed">false</item>
+    </style>
+</resources>
