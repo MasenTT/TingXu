@@ -4,12 +4,28 @@ import java.io.*
 import java.nio.file.Files
 import java.nio.file.StandardCopyOption.*
 import java.util.UUID
+import java.util.concurrent.Executor
 
 enum class Origin(val title:String,val folder:String,val people:Int) {
     RECORDER("普通录音","MIUI/sound_recorder",0),
     PHONE("电话录音","MIUI/sound_recorder/call_rec",2),
     WECHAT("微信通话","MIUI/sound_recorder/app_rec",0)
 }
+data class FolderScan(val files: List<AudioFile>, val otherFiles: Int, val subfolders: Int) {
+    fun description(): String = when {
+        files.isNotEmpty() -> "已发现 "+files.size+" 条录音"
+        subfolders > 0 -> "当前目录没有可识别的录音，有 "+subfolders+" 个子文件夹。请直接选择录音所在的文件夹。"
+        otherFiles > 0 -> "当前目录有 "+otherFiles+" 个文件，但格式未被识别。请核对是否为 MP3、M4A、AAC、WAV 等录音文件。"
+        else -> "当前目录为空。请在小米录音机新录一段，再到文件管理确认保存位置。"
+    }
+}
+
+fun historyWaitReason(paused:Boolean, onlyCharging:Boolean, charging:Boolean):String? = when {
+    paused -> "补转已暂停"
+    onlyCharging && !charging -> "等待充电"
+    else -> null
+}
+
 enum class Stage(val label:String) {
     HISTORY("历史"), SETTLING("等待写入完成"), QUEUED("排队中"), RUNNING("转写中"),
     DONE("已完成"), FAILED("未完成"), SKIPPED("已取消"), REMOVED("已删稿")
@@ -28,8 +44,51 @@ data class AudioFile(val uri:String,val name:String,val size:Long,val modified:L
 }
 data class Item(val id:String,val origin:Origin,val file:AudioFile,val stage:Stage,val since:Long,
                 val note:String="",val present:Boolean=true,
-                val manual:Boolean=false,val failures:Int=0,val retryAt:Long=0,val standalone:Boolean=false)
+                val manual:Boolean=false,val failures:Int=0,val retryAt:Long=0,val standalone:Boolean=false){
+    val shared=standalone&&SharedRecordings.digest(file.uri)!=null
+    val sourceLabel get()=when{shared->"分享导入";standalone->"手动导入";else->origin.title}
+}
 data class Snapshot(val folders:Map<Origin,Folder>,val items:List<Item>)
+
+// Full SAF scans and catalog writes share a single writer. A saved manuscript
+// is an atomic file: only a pending edit/deletion of that same ID must fence
+// a new read. Keep the most recent write token so back-to-back edits stay ordered.
+internal class SavedDocumentLane(private val writer:Executor,private val reader:Executor){
+    private val changes=mutableMapOf<String,Any>()
+    @Synchronized fun change(id:String,action:()->Unit){
+        val token=Any()
+        changes[id]=token
+        writer.execute{
+            try{action()}finally{synchronized(this){changes.remove(id,token)}}
+        }
+    }
+    @Synchronized fun read(id:String,action:()->Unit){
+        val lane=if(id in changes)writer else reader
+        lane.execute(action)
+    }
+}
+
+// Start and finish on the same serial writer. Potentially blocking provider
+// reads never hold that writer; completion is published there exactly once.
+internal class DirectoryReadLane(private val reader:Executor,private val writer:Executor){
+    var running=false
+        private set
+
+    fun <T> start(read:()->T,finish:(Result<T>)->Unit):Boolean {
+        if(running)return false
+        running=true
+        try{
+            reader.execute{
+                val result=runCatching(read)
+                writer.execute{running=false;finish(result)}
+            }
+        }catch(e:java.util.concurrent.RejectedExecutionException){
+            running=false
+            throw e
+        }
+        return true
+    }
+}
 
 // Single writer on the catalog executor. Do not publish an in-memory change until the disk commit succeeds.
 class Catalog(private val root:File) {
@@ -63,6 +122,7 @@ class Catalog(private val root:File) {
                 val item=if(version==0x54583031)base else base.copy(manual=d.readBoolean(),failures=d.readInt(),retryAt=d.readLong(),standalone=version>=0x54583033&&d.readBoolean())
                 items[id]=when {
                     stage==Stage.RUNNING && result(id).isFile -> item.copy(stage=Stage.DONE)
+                    stage==Stage.RUNNING&&item.shared -> item.copy(stage=Stage.QUEUED,note="中断后继续转写")
                     stage==Stage.RUNNING -> item.copy(stage=Stage.SETTLING,since=0,note="中断后重新检查")
                     stage==Stage.DONE && !result(id).isFile -> item.copy(stage=Stage.FAILED,note="本地结果缺失")
                     else -> item
@@ -85,6 +145,14 @@ class Catalog(private val root:File) {
     fun draft(id:String)=File(root,UUID.fromString(id).toString()+".edit")
     fun read(id:String,original:Boolean=false):String{
         check(items[id]?.stage==Stage.DONE)
+        return readFile(id,original)
+    }
+    // Reader thread: inspect only the immutable published state, never the live map.
+    internal fun readPublished(snapshot:Snapshot,id:String,original:Boolean=false):String{
+        check(snapshot.items.any{it.id==id&&it.stage==Stage.DONE})
+        return readFile(id,original)
+    }
+    private fun readFile(id:String,original:Boolean):String{
         return (if(!original&&draft(id).isFile)draft(id) else result(id)).readText()
     }
     fun edit(id:String,text:String){
@@ -93,7 +161,7 @@ class Catalog(private val root:File) {
     }
     fun remove(id:String){
         val t=items[id]?:return
-        require(t.stage==Stage.DONE)
+        require(t.stage==Stage.DONE||t.shared&&t.stage in listOf(Stage.FAILED,Stage.SKIPPED))
         commit{if(t.standalone)items.remove(id) else items[id]=t.copy(stage=Stage.REMOVED,note="")}
         for(f in listOf(result(id),draft(id)))if(f.exists())check(f.delete()){"删除稿件失败，请检查空间"}
     }
@@ -104,6 +172,25 @@ class Catalog(private val root:File) {
             commit{items[id]=Item(id,Origin.RECORDER,file,Stage.DONE,System.currentTimeMillis(),manual=true,standalone=true)}
         }catch(e:Exception){result(id).delete();throw e}
         return id
+    }
+    // Only atomically published share receipts are passed here. IDs are content
+    // based; adopting a receipt again cannot create a second job or overwrite edits.
+    internal fun acceptShared(files:Collection<AudioFile>,reconcile:Boolean=false)=commit{
+        val present=files.associateBy{SharedRecordings.id(it.uri)}
+        if(reconcile)for((id,t) in items.toMap())if(t.shared&&id !in present&&t.present){
+            items[id]=if(t.stage==Stage.DONE)t.copy(present=false)
+                else t.copy(present=false,stage=Stage.FAILED,note="导入副本不存在，请重新分享")
+        }
+        for((id,f) in present){
+            val old=items[id]
+            check(old==null||old.file.uri==f.uri){"录音编号冲突"}
+            items[id]=when{
+                old==null->Item(id,Origin.RECORDER,f,Stage.QUEUED,f.modified,standalone=true)
+                !old.present&&old.stage==Stage.DONE->old.copy(file=f,present=true)
+                !old.present->old.copy(file=f,present=true,stage=Stage.QUEUED,note="",failures=0,retryAt=0)
+                else->old
+            }
+        }
     }
     private fun commit(change:()->Unit){
         val old=snapshot()
@@ -200,15 +287,20 @@ class Catalog(private val root:File) {
         for(id in ids){
             val t=items[id]?:continue
             if(t.stage !in listOf(Stage.HISTORY,Stage.FAILED,Stage.SKIPPED,Stage.REMOVED))continue
-            require(t.present&&folders[t.origin]?.enabled==true){"请先开启对应来源"}
-            items.remove(id);items[id]=t.copy(stage=Stage.SETTLING,since=now,note="",manual=true,failures=0,retryAt=0)
+            if(t.shared){
+                require(t.present){"导入副本不存在，请重新分享"}
+                items[id]=t.copy(stage=Stage.QUEUED,since=now,note="",manual=false,failures=0,retryAt=0)
+            }else{
+                require(t.present&&folders[t.origin]?.enabled==true){"请先开启对应来源"}
+                items.remove(id);items[id]=t.copy(stage=Stage.SETTLING,since=now,note="",manual=true,failures=0,retryAt=0)
+            }
         }
     }
-    fun claim(scanned:Set<Origin>,allowManual:Boolean=true,now:Long=System.currentTimeMillis()):Item? {
+    fun claim(scanned:Set<Origin>,allowManual:Boolean=true,now:Long=System.currentTimeMillis(),allowShared:Boolean=false):Item? {
         if(items.values.any{it.stage==Stage.RUNNING})return null
         val t=items.values.asSequence().filter{
-            it.origin in scanned && it.stage==Stage.QUEUED && it.present && folders[it.origin]?.enabled==true &&
-                (!it.manual||allowManual)&&it.retryAt<=now
+            it.stage==Stage.QUEUED&&it.present&&it.retryAt<=now&&
+                if(it.shared)allowShared else (it.origin in scanned&&folders[it.origin]?.enabled==true&&(!it.manual||allowManual))
         }.minWithOrNull(compareBy<Item>({it.manual},{it.since}))?:return null
         val job=t.copy(stage=Stage.RUNNING,note="")
         commit{items[t.id]=job}
@@ -220,7 +312,8 @@ class Catalog(private val root:File) {
         if(!t.present){items.remove(id);return@commit}
         val tries=t.failures+if(retry)1 else 0
         val delay=if(!retry)0L else if(tries==1)30000L else 120000L
-        items[id]=t.copy(stage=if(tries>2)Stage.FAILED else Stage.SETTLING,since=now,note=reason,failures=tries,retryAt=now+delay)
+        items[id]=t.copy(stage=when{tries>2->Stage.FAILED;t.shared->Stage.QUEUED;else->Stage.SETTLING},
+            since=now,note=reason,failures=tries,retryAt=now+delay)
     }
     fun cancelBatch()=commit{
         for((id,t) in items.toMap())if(t.manual && t.stage in listOf(Stage.SETTLING,Stage.QUEUED))

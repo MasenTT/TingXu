@@ -3,6 +3,9 @@ package cn.tingxu.lab
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
+import android.media.MediaExtractor
+import android.media.MediaFormat
+import android.provider.OpenableColumns
 import android.provider.DocumentsContract as Docs
 import android.provider.DocumentsContract.Document as Col
 import org.json.JSONObject
@@ -80,7 +83,7 @@ object Trees {
         Col.COLUMN_LAST_MODIFIED,Col.COLUMN_MIME_TYPE,Col.COLUMN_FLAGS)
     // The recorder root also contains the call_rec and app_rec subdirectories.
     // Only list direct children, so authorizing one source does not enable another.
-    fun list(ctx:Context,tree:Uri):List<AudioFile>{
+    fun list(ctx:Context,tree:Uri):FolderScan{
         if(tree.pathSegments.size==4){
             ctx.contentResolver.query(tree,arrayOf(Col.COLUMN_MIME_TYPE),null,null,null).use{c->
                 require(c!=null&&c.moveToFirst()&&c.getString(0)==Col.MIME_TYPE_DIR){"子目录不存在，请先生成一段录音再接入"}
@@ -89,17 +92,23 @@ object Trees {
         val children=Docs.buildChildDocumentsUriUsingTree(tree,id(tree))
         return requireNotNull(ctx.contentResolver.query(children,fields,null,null,null)){"目录暂不可用"}.use{c->
             val files=ArrayList<AudioFile>()
+            var otherFiles=0
+            var subfolders=0
             while(c.moveToNext()){
                 val mime=c.getString(4).orEmpty()
-                if(mime==Col.MIME_TYPE_DIR)continue
                 val name=c.getString(1)?:continue
-                if(!AudioFile.supported(name,mime))continue
+                if(name.startsWith("."))continue
+                if(mime==Col.MIME_TYPE_DIR){
+                    if(name !in setOf("call_rec","app_rec"))subfolders++
+                    continue
+                }
+                if(!AudioFile.supported(name,mime)){otherFiles++;continue}
                 val u=Docs.buildDocumentUriUsingTree(tree,c.getString(0))
                 files.add(AudioFile(u.toString(),name,if(c.isNull(2))-1 else c.getLong(2),c.getLong(3),
                     c.getInt(5) and Col.FLAG_PARTIAL != 0))
             }
             check(!c.extras.getBoolean(Docs.EXTRA_LOADING)&&c.extras.getString(Docs.EXTRA_ERROR)==null){"目录尚未加载完成"}
-            files
+            FolderScan(files,otherFiles,subfolders)
         }
     }
     fun matches(ctx:Context,f:AudioFile):Boolean =
@@ -109,14 +118,21 @@ object Trees {
         }==true
 }
 
-data class WatchState(val snapshot:Snapshot,val errors:Map<Origin,String>,val message:String,val scanTime:Long,val times:Map<Origin,Long> = emptyMap(),val checking:Origin?=null)
+data class WatchState(val snapshot:Snapshot,val errors:Map<Origin,String>,val message:String,val scanTime:Long,val times:Map<Origin,Long> = emptyMap(),val checking:Origin?=null,val sourceDetails:Map<Origin,String> = emptyMap())
 class Watch private constructor(private val ctx:Context) {
     companion object {
         private var holder:Watch?=null
         @Synchronized fun get(ctx:Context)=holder?:Watch(ctx.applicationContext).also{holder=it}
     }
     private val serial=Executors.newSingleThreadScheduledExecutor()
+    private val documents=SavedDocumentLane(serial,Executors.newSingleThreadExecutor())
+    private val scanLane=DirectoryReadLane(Executors.newSingleThreadExecutor(),serial)
+    private var folderGeneration=0L
+    private var returnScanPending=false
+    private val refreshReplies=mutableListOf<(Boolean,String)->Unit>()
     private val asr=Executors.newSingleThreadExecutor()
+    private val importer=Executors.newSingleThreadExecutor()
+    private val shares by lazy {SharedRecordings(File(ctx.noBackupFilesDir,"shared-recordings-v1"))}
     private val catalog by lazy {Catalog(File(ctx.noBackupFilesDir,"transcripts"))}
     private val errors=mutableMapOf<Origin,String>()
     private var lastScan=0L
@@ -140,6 +156,7 @@ class Watch private constructor(private val ctx:Context) {
     private var expires=0L
     @Volatile private var interrupted:String?=null
     val diary=ScanDiary(ctx)
+    private val sourceDetails=mutableMapOf<Origin,String>()
     private val times=mutableMapOf<Origin,Long>()
     @Volatile var checking:Origin?=null
         private set
@@ -180,6 +197,7 @@ class Watch private constructor(private val ctx:Context) {
         if(on&&!had)diary.log(if(scheduled)"扫描计划已重新登记" else "扫描计划登记失败")
     }
     private fun charging()=ctx.getSystemService(android.os.BatteryManager::class.java).isCharging
+    fun historyWait()=historyWaitReason(paused,chargeOnly,charging())
     fun pauseBatch(value:Boolean)=submit{
         paused=value;prefs.edit().putBoolean("paused",value).apply()
         if(value&&currentManual)interrupted=current
@@ -214,7 +232,7 @@ class Watch private constructor(private val ctx:Context) {
         }
     }
     private fun publish(message:String=""){
-        state=WatchState(catalog.snapshot(),errors.toMap(),message,lastScan,times.toMap(),checking)
+        state=WatchState(catalog.snapshot(),errors.toMap(),message,lastScan,times.toMap(),checking,sourceDetails.toMap())
     }
     private fun safely(action:()->Unit){
         try{action()}catch(e:Exception){
@@ -229,7 +247,7 @@ class Watch private constructor(private val ctx:Context) {
     private fun submit(action:()->Unit){serial.execute{safely(action)}}
     init {
         submit{diary.recover()}
-        serial.scheduleWithFixedDelay({if(active())safely{scan()}},6,6,TimeUnit.SECONDS)
+        serial.scheduleWithFixedDelay({if(active())safely{kickShared();scan()}},6,6,TimeUnit.SECONDS)
     }
     private var firstOpen=true
     private val recovery by lazy{prefs.getStringSet("returnJobs",emptySet()).orEmpty().toMutableSet()}
@@ -241,9 +259,25 @@ class Watch private constructor(private val ctx:Context) {
     }
     fun attach(owner:Any){foreground=owner;submit{
         diary.log((if(firstOpen)"进程首次打开" else "返回前台")+" "+trace())
-        firstOpen=false;refreshPlan();scan(true);loadDirectory();publish()}}
+        if(firstOpen){
+            // Recover atomically committed copies from shares whose original grant is gone.
+            catalog.acceptShared(shares.inventory(),reconcile=true)
+            firstOpen=false
+            publish()
+        }
+        kickShared();refreshPlan();scan(true);loadDirectory();publish()}}
     fun detach(owner:Any){if(foreground===owner)foreground=null}
-    fun refresh()=submit{scan()}
+    fun refresh(reply:(Boolean,String)->Unit)=submit{
+        refreshReplies.add(reply)
+        try{scan()}catch(e:Exception){
+            reportRefresh(false,"扫描未完成。请检查录音目录权限或稍后重试。");throw e
+        }
+    }
+    private fun reportRefresh(needsSource:Boolean,message:String){
+        val pending=refreshReplies.toList()
+        refreshReplies.clear()
+        pending.forEach{it(needsSource,message)}
+    }
     fun choose(origins:List<Origin>,grant:Uri,report:(String)->Unit)=submit{
         checking=origins.first();publish()
         val summary=mutableListOf<String>()
@@ -254,8 +288,8 @@ class Watch private constructor(private val ctx:Context) {
                 val outcome=try{
                     val tree=Trees.target(grant,o)
                     val name=Trees.id(tree).substringAfter(':')
-                    val count=connect(o,tree)
-                    "$name\n已接入 · 发现 $count 条"
+                    val detail=connect(o,tree)
+                    "$name\n已接入 · $detail"
                 }catch(e:Exception){
                     when(e){
                         is IllegalArgumentException->e.message?:"请重新选择"
@@ -272,11 +306,15 @@ class Watch private constructor(private val ctx:Context) {
             report(summary.joinToString("\n\n"))
         }
     }
-    private fun connect(o:Origin,tree:Uri):Int{
+    private fun connect(o:Origin,tree:Uri):String{
         val old=catalog.snapshot().folders[o]
         require(catalog.snapshot().folders.none{it.key!=o&&Trees.same(Uri.parse(it.value.tree),tree)}){"同一目录不能绑定两个来源"}
         require(catalog.snapshot().items.none{it.origin==o&&it.stage==Stage.RUNNING}){"请先等待该来源完成转写"}
-        val files=Trees.list(ctx,tree)
+        val result=Trees.list(ctx,tree)
+        // Reject an in-flight scan of the old grant or baseline, even if the
+        // user disables and re-enables the exact same folder before it finishes.
+        folderGeneration++
+        val files=result.files
         val name=Trees.id(tree).substringAfterLast('/').substringAfterLast(':')
         if(old?.tree!=tree.toString()||!old.enabled){
             val seen=catalog.snapshot().items.map{it.id}.toHashSet()
@@ -295,7 +333,7 @@ class Watch private constructor(private val ctx:Context) {
         if(old!=null&&old.tree!=tree.toString())release(Uri.parse(old.tree))
         times[o]=System.currentTimeMillis()
         schedule();errors.remove(o);diary.log(o.title+"已接入")
-        return files.size
+        return result.description().also{sourceDetails[o]=it}
     }
     private fun release(tree:Uri){
         val grant=Trees.root(tree)
@@ -304,14 +342,87 @@ class Watch private constructor(private val ctx:Context) {
     }
     fun enable(o:Origin,on:Boolean)=submit{
         val f=catalog.snapshot().folders[o]?:return@submit
-        catalog.configure(o,f.copy(enabled=on))
+        catalog.configure(o,f.copy(enabled=on));folderGeneration++
         schedule();errors.remove(o);if(on)scan()else publish("已关闭，待处理文件转入历史")
     }
     fun forget(o:Origin)=submit{
         val f=catalog.snapshot().folders[o]?:return@submit
-        catalog.configure(o,null);times.remove(o);diary.log(o.title+"已解除");schedule();release(Uri.parse(f.tree));errors.remove(o);publish("已解除目录授权，保留本机转写稿")
+        catalog.configure(o,null);folderGeneration++;times.remove(o);sourceDetails.remove(o);diary.log(o.title+"已解除");schedule();release(Uri.parse(f.tree));errors.remove(o);publish("已解除目录授权，保留本机转写稿")
     }
-    fun request(ids:Set<String>)=submit{catalog.request(ids,System.currentTimeMillis());publish("已选入队，等待文件稳定")}
+    fun request(ids:Set<String>)=submit{
+        catalog.request(ids,System.currentTimeMillis())
+        val isShared=catalog.snapshot().items.any{it.id in ids&&it.shared}
+        if(isShared)kickShared()
+        publish(if(isShared)"已放入转写队列" else "已选入队，等待文件稳定")
+    }
+    fun audioUri(item:Item):Uri? {
+        if(!item.present)return null
+        return if(item.shared)shares.local(item.file.uri)?.let{Uri.fromFile(it)} else Uri.parse(item.file.uri)
+    }
+    // A confirmed send imports exactly this URI, not its parent or any other recording.
+    fun receiveShare(uri:Uri,copied:()->Unit,reply:(Boolean,String)->Unit){
+        val confirmed=android.os.SystemClock.elapsedRealtime()
+        android.util.Log.i("TXShare","确认导入")
+        importer.execute{
+            val saved=try{
+                if(uri.scheme!="content"||uri.authority.isNullOrBlank())throw ShareProblem("请在录音机中选择一条录音再分享")
+                if(ctx.checkUriPermission(uri,android.os.Process.myPid(),android.os.Process.myUid(),Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                    !=android.content.pm.PackageManager.PERMISSION_GRANTED)
+                    throw ShareProblem("录音机未授予读取权限，请重新分享")
+                val resolver=ctx.contentResolver
+                val metadata=runCatching{
+                    resolver.query(uri,arrayOf(OpenableColumns.DISPLAY_NAME,OpenableColumns.SIZE),null,null,null)?.use{c->
+                        if(c.moveToFirst())(if(c.isNull(0))null else c.getString(0)) to (if(c.isNull(1))null else c.getLong(1)) else null
+                    }
+                }.getOrNull()
+                shares.receive(metadata?.first,metadata?.second,System.currentTimeMillis(),
+                    open={resolver.openInputStream(uri)?:throw ShareProblem("录音机没有提供音频，请重新分享")},
+                    valid={file->
+                        val media=MediaExtractor()
+                        try{
+                            media.setDataSource(file.absolutePath)
+                            val track=(0 until media.trackCount).asSequence().map{media.getTrackFormat(it)}
+                                .firstOrNull{it.getString(MediaFormat.KEY_MIME)?.startsWith("audio/")==true}
+                                ?:throw ShareProblem("所分享的文件没有可用录音")
+                            if(track.containsKey(MediaFormat.KEY_DURATION)&&track.getLong(MediaFormat.KEY_DURATION)>3600000000L)
+                                throw ShareProblem("单条录音最长 60 分钟")
+                        }catch(e:ShareProblem){throw e}
+                        catch(_:Exception){throw ShareProblem("听叙无法打开该音频格式，未导入")}
+                        finally{media.release()}
+                    })
+            }catch(e:Exception){
+                reply(false,when(e){
+                    is ShareProblem->e.message?:"未导入"
+                    is SecurityException->"录音读取权限已失效，请重新分享"
+                    else->"无法保存录音，请检查存储空间后重新分享"
+                })
+                return@execute
+            }
+            val id=SharedRecordings.id(saved.uri)
+            val copiedAt=android.os.SystemClock.elapsedRealtime()
+            android.util.Log.i("TXShare","副本落盘 "+id.take(8)+" 复制耗时="+(copiedAt-confirmed)+"ms")
+            copied()
+            submit{
+                val repeated=try {
+                    val receipt=shares.committed(saved.uri)?:throw ShareProblem("本机副本已移除，请重新分享")
+                    val wasPresent=state.snapshot.items.any{it.id==id&&it.present}
+                    catalog.acceptShared(listOf(receipt))
+                    publish()
+                    wasPresent
+                }catch(e:Exception){
+                    reply(false,if(e is ShareProblem)e.message?:"未导入" else "副本已保存，重开听叙可继续处理")
+                    return@submit
+                }
+                val queuedAt=android.os.SystemClock.elapsedRealtime()
+                android.util.Log.i("TXShare",(if(repeated)"复用已有任务 " else "写入队列 ")+id.take(8)+" 落盘至入队="+(queuedAt-copiedAt)+"ms")
+                reply(true,if(repeated)"这条录音已导入，可在任务或录音页查看" else "已保存本机副本，转写进度在任务页")
+                kickShared();publish()
+            }
+        }
+    }
+    private fun kickShared(){
+        if(foreground!=null&&current==null)catalog.claim(emptySet(),allowShared=true)?.let{start(it)}
+    }
     fun cancel(id:String)=submit{
         if(current==id)cancelId=id else catalog.finish(id,null,cancel=true)
         publish("已请求取消")
@@ -373,13 +484,17 @@ class Watch private constructor(private val ctx:Context) {
         require(catalog.snapshot().items.any{it.id==id&&it.stage==Stage.DONE})
         index.set(id,field,value);summaries=index.summaries();publish("已保存")
     }
-    fun edit(id:String,json:String)=submit{
+    private fun changeDocument(id:String,action:()->Unit)=documents.change(id){safely(action)}
+    fun edit(id:String,json:String)=changeDocument(id){
         val d=JSONObject(json);catalog.edit(id,json);update(id,d);publish("当前稿已保存，机器原稿已保留")
     }
-    fun remove(id:String)=submit{
-        index.remove(id);catalog.remove(id);summaries=index.summaries()
+    fun remove(id:String)=changeDocument(id){
+        val t=catalog.snapshot().items.firstOrNull{it.id==id}?:return@changeDocument
+        require(t.stage==Stage.DONE||t.shared&&t.stage in listOf(Stage.FAILED,Stage.SKIPPED)){"录音状态已改变"}
+        if(t.shared)shares.discard(t.file.uri)
+        catalog.remove(id);index.remove(id);summaries=index.summaries()
         prefs.edit().remove("pos$id").apply()
-        publish("已删除本机稿件，原录音保留")
+        publish(if(t.shared)"已删除听叙中的导入副本，来源录音不变" else "已删除本机稿件，原录音保留")
     }
     fun saveSingle(uri:Uri,name:String,original:String,json:String,reply:(String)->Unit)=submit{
         try{
@@ -388,57 +503,101 @@ class Watch private constructor(private val ctx:Context) {
             update(id,JSONObject(json));publish("转写稿已存入录音页");reply(id)
         }catch(e:Exception){reply("");throw e}
     }
-    fun preview(ids:Set<String>,reply:(Int,Long,Int)->Unit)=submit{
-        val files=catalog.snapshot().items.filter{it.id in ids}
-        asr.execute{
-            var duration=0L;var missing=0
-            for(t in files){
-                val reader=android.media.MediaMetadataRetriever()
-                try{
-                    reader.setDataSource(ctx,Uri.parse(t.file.uri))
-                    val ms=reader.extractMetadata(android.media.MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull()
-                    if(ms!=null&&ms>0)duration+=ms else missing++
-                }catch(_:Exception){missing++}finally{runCatching{reader.release()}}
-            }
-            reply(files.size,duration,missing)
-        }
+    fun read(id:String,original:Boolean=false,callback:(JSONObject?)->Unit)=documents.read(id){
+        callback(runCatching{JSONObject(catalog.readPublished(state.snapshot,id,original))}.getOrNull())
     }
-    fun read(id:String,original:Boolean=false,callback:(JSONObject?)->Unit)=submit{
-        callback(runCatching{JSONObject(catalog.read(id,original))}.getOrNull())
-    }
-    private fun scan(returned:Boolean=false){
+    private data class ScanReading(val folder:Folder,val result:FolderScan?,val issue:String?=null,val capturedAt:Long=0)
+    private fun canRead(tree:Uri):Boolean=runCatching{
+        val grant=Trees.root(tree)
+        ctx.contentResolver.persistedUriPermissions.any{it.isReadPermission&&it.uri==grant}
+    }.getOrDefault(false)
+
+    private fun expireBackground(){
         if(backgroundToken!=null&&android.os.SystemClock.elapsedRealtime()>=expires){
             if(foreground==null&&session==null)interrupted=current
             finishBackground()
         }
-        if(!active())return
-        if(!indexed)syncIndex()
-        val scanned=mutableSetOf<Origin>()
+    }
+
+    private fun scan(returned:Boolean=false){
+        if(returned)returnScanPending=true
+        expireBackground()
+        if(!active()){
+            reportRefresh(false,"请回到应用后再扫描。")
+            return
+        }
+        if(scanLane.running)return
+        val generation=folderGeneration
+        val folders=catalog.snapshot().folders.filterValues{it.enabled}
+        if(folders.isEmpty()){
+            returnScanPending=false
+            if(!indexed)syncIndex()
+            if(backgroundToken!=null)finishBackground()
+            publish()
+            reportRefresh(true,"还没有开启录音来源。请先在设置中选择录音文件夹。")
+            return
+        }
+        val returnedNow=returnScanPending
+        returnScanPending=false
         val behind=foreground==null
         val label=trace()
         val dark=screenOff()
-        val before=catalog.snapshot()
-        val previous=before.items.size
-        val enabled=before.folders.values.count{it.enabled}
-        for((o,f) in catalog.snapshot().folders){
-            if(!f.enabled)continue
-            if(ctx.contentResolver.persistedUriPermissions.none{it.isReadPermission&&it.uri==Trees.root(Uri.parse(f.tree))}){
-                if(o !in errors)diary.log(o.title+"读取权限失效")
-                errors[o]="授权已失效，请重新选择文件夹";continue
-            }
-            val files=try{Trees.list(ctx,Uri.parse(f.tree))}
+        scanLane.start(read={
+            folders.mapValues{(_,f)->
+                val tree=Uri.parse(f.tree)
+                if(!canRead(tree))ScanReading(f,null,"授权已失效，请重新选择文件夹")
+                else try{ScanReading(f,Trees.list(ctx,tree),capturedAt=System.currentTimeMillis())}
                 catch(e:Exception){
-                    val reason=when(e){
+                    ScanReading(f,null,when(e){
                         is SecurityException->"读取权限失效，请重新授权"
                         is java.io.FileNotFoundException->"找不到目录，请重新选择"
                         else->"目录暂不可读，请检查位置或重新授权"
-                    }
-                    if(errors[o]!=reason)diary.log(o.title+" · "+reason)
-                    errors[o]=reason;continue
+                    })
                 }
-            catalog.observe(o,files,System.currentTimeMillis())
+            }
+        },finish={out->safely{
+            try{
+                expireBackground()
+                when{
+                    !active()->reportRefresh(false,"请回到应用后再扫描。")
+                    folderGeneration!=generation->{
+                        if(returnedNow)returnScanPending=true
+                        scan()
+                    }
+                    else->{
+                        completeScan(out.getOrThrow(),returnedNow,behind,label,dark)
+                        if(refreshReplies.isNotEmpty())reportRefresh(false,folders.keys.joinToString("\n\n"){o->
+                            o.title+"："+(errors[o]?:sourceDetails[o]?:"尚未完成，请重试")
+                        })
+                        if(returnScanPending)scan()
+                    }
+                }
+            }catch(e:Exception){
+                if(backgroundToken!=null)finishBackground()
+                reportRefresh(false,"扫描未完成。请检查录音目录权限或稍后重试。")
+                throw e
+            }
+        }})
+    }
+    private fun completeScan(reads:Map<Origin,ScanReading>,returned:Boolean,behind:Boolean,label:String,dark:Boolean){
+        if(!indexed)syncIndex()
+        val scanned=mutableSetOf<Origin>()
+        val before=catalog.snapshot()
+        val previous=before.items.size
+        val enabled=reads.size
+        for((o,reading) in reads){
+            if(before.folders[o]!=reading.folder)continue
+            val result=reading.result
+            val issue=if(result!=null&&!canRead(Uri.parse(reading.folder.tree)))"授权已失效，请重新选择文件夹" else reading.issue
+            if(issue!=null||result==null){
+                val reason=issue?:"目录暂不可读，请检查位置或重新授权"
+                if(errors[o]!=reason)diary.log(o.title+" · "+reason)
+                errors[o]=reason;continue
+            }
+            catalog.observe(o,result.files,reading.capturedAt)
+            sourceDetails[o]=result.description()
             errors.remove(o)
-            times[o]=System.currentTimeMillis();scanned.add(o)
+            times[o]=reading.capturedAt;scanned.add(o)
         }
         val after=catalog.snapshot().items
         if(after.size!=previous||after.indices.any{after[it].id!=before.items[it].id}){
@@ -472,10 +631,10 @@ class Watch private constructor(private val ctx:Context) {
                 diary.mark("catchup",lastScan);diary.log("返回前台补扫成功"+delta)
             }else if(diff!=0)diary.log(label+"扫描"+delta)
         }
-        val allow=!paused&&(!chargeOnly||charging())
+        val allow=historyWait()==null
         if(currentManual&&!allow)interrupted=current
         if(active()&&current==null){
-            val job=catalog.claim(scanned,allow)
+            val job=catalog.claim(scanned,allow,allowShared=foreground!=null)
             if(job!=null)start(job)
             else if(backgroundToken!=null&&catalog.snapshot().items.none{
                 it.origin in scanned && it.stage==Stage.SETTLING && (!it.manual||allow) &&
@@ -485,17 +644,37 @@ class Watch private constructor(private val ctx:Context) {
     }
     private fun start(job:Item){
         audit(job,"开始转写")
-        current=job.id;currentManual=job.manual;cancelId=null;interrupted=null;progress="准备中"
+        current=job.id;currentManual=job.manual;cancelId=null;interrupted=null
+        progress=if(job.shared)"等待本机转写引擎" else "准备中"
         asr.execute{
             var text:String?=null
             var failure=""
             var retry=false
             try{
-                check(Trees.matches(ctx,job.file)){"录音已变化，请重新扫描"}
-                val result=LocalEngine.run(ctx,Uri.parse(job.file.uri),job.origin.people,0){p,s->
-                    progress="$s · $p%";cancelId!=job.id&&interrupted!=job.id
+                val source=checkNotNull(audioUri(job)){"导入副本不存在，请重新分享"}
+                fun checkSource(){
+                    if(job.shared)check(shares.committed(job.file.uri)?.same(job.file)==true){"导入副本不存在，请重新分享"}
+                    else check(Trees.matches(ctx,job.file)){"录音已变化，请重新扫描"}
                 }
-                check(Trees.matches(ctx,job.file)){"录音已变化，请重新扫描"}
+                checkSource()
+                var engineStarted=false
+                var recognizing=false
+                val result=LocalEngine.run(ctx,source,job.origin.people,0){p,s->
+                    val keep=cancelId!=job.id&&interrupted!=job.id
+                    if(keep){
+                        if(job.shared&&!engineStarted){
+                            engineStarted=true
+                            android.util.Log.i("TXShare","本机引擎已启动 "+job.id.take(8))
+                        }
+                        if(job.shared&&!recognizing&&s=="准备识别"){
+                            recognizing=true
+                            android.util.Log.i("TXShare","解码完成并进入识别 "+job.id.take(8))
+                        }
+                        progress="$s · $p%"
+                    }
+                    keep
+                }
+                checkSource()
                 check(result.getJSONArray("turns").length()>0){"未识别到语音"}
                 text=result.toString()
             }catch(e:Exception){
@@ -522,10 +701,10 @@ class Watch private constructor(private val ctx:Context) {
                     if(back){diary.mark("recovered",now);saveRecovery()}
                     audit(job,if(back)"重开补转完成" else "转写完成")
                 }
-                diary.log((if(active())trace() else "已离开")+" · "+job.origin.title+" · "+(finalStage?.label?:"文件变化"))
+                diary.log((if(active())trace() else "已离开")+" · "+job.sourceLabel+" · "+(finalStage?.label?:"文件变化"))
                 if(text!=null&&catalog.snapshot().items.any{it.id==job.id&&it.stage==Stage.DONE})update(job.id,JSONObject(text))
                 publish()
-                if(active())scan()
+                if(active()){kickShared();scan()}
             }
         }
     }

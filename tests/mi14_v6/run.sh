@@ -2,17 +2,17 @@
 set -euo pipefail
 umask 077
 cd "$(dirname "$0")"
-if [[ -d ../../build && -f ../../build/TingXu-Lab-0.5.2-arm64.apk ]]; then cd ../../build; fi
+if [[ -d ../../build && -f ../../build/TingXu-Lab-0.5.6-arm64.apk ]]; then cd ../../build; fi
 adb="${ADB:-$HOME/Library/Android/sdk/platform-tools/adb}"
-apk=TingXu-Lab-0.5.2-arm64.apk
-testapk=TingXu-DeviceCheck-052.apk
+apk=TingXu-Lab-0.5.6-arm64.apk
+testapk=TingXu-DeviceCheck-056.apk
 [[ -f "$apk" && -f "$testapk" ]] || { echo '请将两个 APK 和脚本放在同一目录';exit 1; }
-echo "e9047a50e6461559fb01274f9e45e9d3d5cfdbea64904c14ab48683dbadff179  $apk" | shasum -a256 -c -
+echo "d92de72fe38942e940a0fb8c1407d31c64b191071e27044fe3f22c90ca871e29  $apk" | shasum -a256 -c -
 [[ "$("$adb" shell getprop ro.product.device | tr -d '\r')" == houji ]] || { echo '需要唯一的小米 14 设备，可用 ANDROID_SERIAL 指定';exit 1; }
 "$adb" install --no-incremental -r "$apk"
 "$adb" install --no-incremental -r -t "$testapk"
-"$adb" shell dumpsys package cn.tingxu.lab | grep -F 'versionName=0.5.2-lab'
-log="TingXu-052-$(date +%Y%m%d-%H%M%S).log"
+"$adb" shell dumpsys package cn.tingxu.lab | grep -F 'versionName=0.5.6-lab'
+log="TingXu-056-$(date +%Y%m%d-%H%M%S).log"
 python3 - "$adb" <<'END' 2>&1 | tee "$log"
 import sys,subprocess
 try:

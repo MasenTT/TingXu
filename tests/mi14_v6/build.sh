@@ -17,5 +17,5 @@ jar --create --file build/mi14_v6/test.jar -C build/mi14_v6/classes .
 "$bt/aapt2" link --manifest tests/mi14_v6/AndroidManifest.xml -I "$api" -A build/mi14_v6/assets -o build/mi14_v6/base.apk
 (cd build/mi14_v6/dex && zip -q ../base.apk classes.dex)
 "$bt/zipalign" -f 4 build/mi14_v6/base.apk build/mi14_v6/aligned.apk
-"$bt/apksigner" sign --ks "$HOME/.android/debug.keystore" --ks-key-alias androiddebugkey --ks-pass pass:android --out build/TingXu-DeviceCheck-052.apk build/mi14_v6/aligned.apk
-for apk in build/TingXu-DeviceCheck-052.apk build/TingXu-Lab-0.5.2-arm64.apk; do "$bt/apksigner" verify --print-certs "$apk" | grep 'certificate SHA-256 digest'; done
+"$bt/apksigner" sign --ks "$HOME/.android/debug.keystore" --ks-key-alias androiddebugkey --ks-pass pass:android --out build/TingXu-DeviceCheck-056.apk build/mi14_v6/aligned.apk
+for apk in build/TingXu-DeviceCheck-056.apk build/TingXu-Lab-0.5.6-arm64.apk; do "$bt/apksigner" verify --print-certs "$apk" | grep 'certificate SHA-256 digest'; done

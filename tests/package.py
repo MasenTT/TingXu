@@ -3,7 +3,7 @@ import sys,subprocess,hashlib,zipfile
 root=Path.home()/'Library/Android/sdk'
 bt=root/'build-tools/36.0.0'
 ndk=root/'ndk/28.2.13676358/toolchains/llvm/prebuilt/darwin-x86_64/bin'
-apk=Path('build/TingXu-Lab-0.5.2-arm64.apk')
+apk=Path('build/TingXu-Lab-0.5.6-arm64.apk')
 def cmd(*args):
     return subprocess.check_output(args,text=True)
 assert 'Verifies' in cmd(bt/'apksigner','verify','--verbose',apk)
@@ -11,7 +11,7 @@ cmd(bt/'zipalign','-c','-P','16','4',apk)
 perms=cmd(bt/'aapt2','dump','permissions',apk)
 assert perms.count("uses-permission")==6 and all("android.permission."+x in perms for x in ("RECEIVE_BOOT_COMPLETED","FOREGROUND_SERVICE","FOREGROUND_SERVICE_DATA_SYNC","POST_NOTIFICATIONS","WAKE_LOCK","READ_CONTACTS")),perms
 abi=cmd(bt/'aapt2','dump','badging',apk)
-assert "versionCode='502'" in abi and "versionName='0.5.2-lab'" in abi
+assert "versionCode='506'" in abi and "versionName='0.5.6-lab'" in abi
 assert 'cn.tingxu.lab.MainActivity'  in abi and 'arm64-v8a' in abi
 with zipfile.ZipFile(apk) as z:
     for f in Path('models').iterdir():

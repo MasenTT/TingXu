@@ -317,8 +317,8 @@ class MainActivity:Studio(){
             if(isDestroyed||activeId!=t.id)return@runOnUiThread
             val path=runCatching{android.provider.DocumentsContract.getDocumentId(Uri.parse(t.file.uri)).removePrefix("primary:")}.getOrDefault(t.file.name)
             android.app.AlertDialog.Builder(this).setTitle("录音信息").setMessage(
-                (if(t.standalone)"手动导入" else t.origin.title)+" · 编号 "+t.id.take(8)+"\n\n"+mask(path)+
-                "\n\n首次发现   "+since(first)+"\n原稿生成   "+since(completed)+"\n文件修改   "+since(t.file.modified))
+                t.sourceLabel+" · 编号 "+t.id.take(8)+"\n\n"+mask(path)+
+                "\n\n首次发现   "+since(first)+"\n原稿生成   "+since(completed)+"\n"+(if(t.shared)"导入时间" else "文件修改")+"   "+since(t.file.modified))
                 .setPositiveButton("完成",null).show()
         }}
     }
@@ -332,7 +332,10 @@ class MainActivity:Studio(){
         val filtered=phrase.isNotBlank()||browse.source!=-1||browse.filtered()
         if(rows.isEmpty()){
             if(filtered){
-                empty("search","没有匹配的录音","试试其他关键词，或清除当前筛选条件。")
+                if(page==4&&browse.source==Origin.RECORDER.ordinal&&phrase.isBlank()&&!browse.filtered()){
+                    empty("wave","暂时没有普通录音","新版小米录音机可能将录音保存在系统保护目录。选择文件夹看不到时，请从录音机分享。")
+                    library.addView(button("如何分享录音",true){shareHelp()})
+                }else empty("search","没有匹配的录音","试试其他关键词，或清除当前筛选条件。")
                 library.addView(button("显示全部录音"){browse.clear();matches=emptyMap();filters();render();scroll.scrollTo(0,0)})
             }else if(page==6){
                 empty("contacts","还没有关联录音","回到客户列表，选择一条录音进行关联。")
@@ -341,6 +344,7 @@ class MainActivity:Studio(){
                 controls.visibility=View.GONE
                 empty("wave","把录音变成文字","在手机上离线转写，点一句就能回听原声。")
                 library.addView(button("导入录音",true){launchImport()})
+                library.addView(button("从小米录音机分享"){shareHelp()})
                 library.addView(button(if(enabled)"从历史录音中选择" else "设置自动转写"){if(enabled)push(1)else tab(2)})
             }
             return
@@ -358,7 +362,7 @@ class MainActivity:Studio(){
             val done=t.stage==Stage.DONE
             val target=g!!
             if(target.childCount>0)target.rule(16)
-            val meta=mutableListOf(if(t.standalone)"手动导入" else t.origin.title)
+            val meta=mutableListOf(t.sourceLabel)
             if(t.file.modified>0)meta.add(date.format(java.util.Date(t.file.modified)).takeLast(5))
             if(m!=null)meta.add(stamp(m.length))
             if(!done)meta.add(t.stage.label)
@@ -389,12 +393,17 @@ class MainActivity:Studio(){
 
     private fun manage(t:Item){
         val m=watch.summaries[t.id]
-        menu(headline(t),listOf(if(m?.star==true)"取消收藏" else "收藏","修改标题","关联或解除客户","删除本机转写稿")){i->
+        val delete=if(t.shared)"删除导入副本与稿件" else "删除本机转写稿"
+        menu(headline(t),listOf(if(m?.star==true)"取消收藏" else "收藏","修改标题","关联或解除客户",delete)){i->
             when(i){
                 0->watch.tag(t.id,"star",if(m?.star==true)"0" else "1")
                 1->input("录音标题",m?.title?.takeIf{it.isNotBlank()}?:t.file.name){watch.tag(t.id,"title",it)}
                 2->link(t)
-                3->confirm("删除机器稿与修订稿？保留原音，不会自动重转。"){watch.remove(t.id);if(activeId==t.id){doc=null;activeId=null;results.removeAllViews();leave()}}
+                3->confirm(if(t.shared)"删除听叙中的录音副本及文稿？小米录音机中的原录音不受影响。"
+                    else "删除机器稿与修订稿？保留原音，不会自动重转。"){
+                    watch.remove(t.id)
+                    if(activeId==t.id){doc=null;activeId=null;results.removeAllViews();leave()}
+                }
             }
         }
     }
@@ -534,14 +543,23 @@ class MainActivity:Studio(){
     private var busy=false
     private var uri:Uri?=null
     private var player:MediaPlayer?=null
+    private var openingSaved=0L
+    @Volatile private var playbackGeneration=0L
+    private var preparingAudio=false
     private var doc:JSONObject?=null
     private var raw=false
     private var ready=false
     private var pendingExport:java.io.File?=null
     private var expectedBytes=0L
     private var preparingExport=false
+    private var initialShareAnswered=false
+    private var receivingShare=false
+    private var shareStatus:String?=null
+    private lateinit var shareBanner:TextView
+    private var sharePrompt:android.app.AlertDialog?=null
     override fun onSaveInstanceState(outState:Bundle){
         super.onSaveInstanceState(outState)
+        outState.putBoolean("initialShareAnswered",initialShareAnswered)
         pendingExport?.let{
             outState.putString("exportName",it.name)
             outState.putLong("exportSize",expectedBytes)
@@ -582,6 +600,11 @@ class MainActivity:Studio(){
             insets
         }
         header=row();root.addView(header)
+        shareBanner=txt("",14,accent).apply{
+            pad(18,8);accessibilityLiveRegion=View.ACCESSIBILITY_LIVE_REGION_POLITE
+            setOnClickListener{if(!receivingShare)setShareStatus(null)}
+        }
+        root.addView(shareBanner);setShareStatus(shareStatus)
         scroll=ScrollView(this).apply{isVerticalScrollBarEnabled=false}
         root.addView(scroll,LinearLayout.LayoutParams(-1,0,1f))
         body=box()
@@ -678,11 +701,62 @@ class MainActivity:Studio(){
         buildUI()
         if(android.os.Build.VERSION.SDK_INT>=33)onBackInvokedDispatcher.registerOnBackInvokedCallback(0){back()}
         redraw()
-        if(intent.action==Intent.ACTION_SEND){
-            @Suppress("DEPRECATION")
-            val shared=intent.getParcelableExtra<Uri>(Intent.EXTRA_STREAM)
-            if(shared?.scheme=="content")confirm("导入分享的录音并在本机转写？"){importFile(shared)}
+        initialShareAnswered=b?.getBoolean("initialShareAnswered")==true
+        if(!initialShareAnswered)offerShare(intent,true)
+    }
+    override fun onNewIntent(intent:Intent){
+        super.onNewIntent(intent);offerShare(intent)
+    }
+    @Suppress("DEPRECATION")
+    private fun offerShare(incoming:Intent,initial:Boolean=false){
+        if(incoming.action!=Intent.ACTION_SEND)return
+        if(receivingShare||sharePrompt!=null){tip("已有一条分享录音正在处理");return}
+        fun answered(){if(initial)initialShareAnswered=true}
+        val clip=incoming.clipData
+        val explicit=runCatching{
+            if(android.os.Build.VERSION.SDK_INT>=33)incoming.getParcelableExtra(Intent.EXTRA_STREAM,Uri::class.java)
+            else incoming.getParcelableExtra<Uri>(Intent.EXTRA_STREAM)
+        }.getOrNull()
+        val clipUri=clip?.takeIf{it.itemCount==1}?.getItemAt(0)?.uri
+        val uri=explicit?:clipUri
+        if(uri==null||uri.scheme!="content"||!incoming.type.orEmpty().startsWith("audio/")||
+            (clip?.itemCount?:0)>1||(explicit!=null&&clipUri!=null&&explicit!=clipUri)||
+            incoming.flags and Intent.FLAG_GRANT_READ_URI_PERMISSION==0){
+            answered();tip("请从录音机分享一条可读取的音频");return
         }
+        val dialog=android.app.AlertDialog.Builder(this).setTitle("导入这一条录音？")
+            .setMessage("保存一份副本到听叙，只在本机转写，之后也可以回听。不修改录音机里的原件。")
+            .setNegativeButton("取消"){_,_->answered()}
+            .setPositiveButton("保存并转写"){_,_->
+                answered();receivingShare=true
+                if(page==4&&!busy&&!pressedSave)tab(0)
+                setShareStatus("正在保存分享的录音…")
+                watch.receiveShare(uri,copied={runOnUiThread{
+                    if(!isDestroyed&&!isFinishing&&receivingShare)setShareStatus("副本已保存，正在加入转写队列…")
+                }}){ok,message->runOnUiThread{
+                    receivingShare=false
+                    if(isDestroyed||isFinishing)return@runOnUiThread
+                    setShareStatus(if(ok)null else message)
+                    if(ok){if(page==0)render();tip(message)}
+                }}
+            }
+            .create()
+        sharePrompt=dialog
+        dialog.setOnCancelListener{answered()}
+        dialog.setOnDismissListener{if(sharePrompt===dialog)sharePrompt=null}
+        dialog.show()
+    }
+    private fun setShareStatus(message:String?){
+        shareStatus=message
+        shareBanner.text=message.orEmpty()
+        shareBanner.visibility=if(message==null)View.GONE else View.VISIBLE
+        shareBanner.isClickable=message!=null&&!receivingShare
+    }
+    private fun shareHelp(){
+        android.app.AlertDialog.Builder(this).setTitle("从小米录音机分享")
+            .setMessage("1. 打开小米录音机，选中一条普通录音。\n2. 点分享，选「听叙」，再点「保存并转写」。\n3. 在听叙的任务页看进度，完成后可回听。\n\nAndroid 不允许听叙扫描 Android/data。如果想自动处理新增，请先在录音机把文件导出到 Documents 等共享目录，再在下面选择该文件夹。")
+            .setNegativeButton("知道了",null)
+            .setPositiveButton("选择共享目录"){_,_->pick(Origin.RECORDER,true)}.show()
     }
     override fun onConfigurationChanged(newConfig:android.content.res.Configuration){
         super.onConfigurationChanged(newConfig)
@@ -699,6 +773,20 @@ class MainActivity:Studio(){
         if(page!=3)push(3)
         who.setSelection(0);route.setSelection(0);readerQuery="";load(u);display()
     }
+    private var manualScanning=false
+    private var manualScanResult:Pair<Boolean,String>?=null
+    private fun scanFromTasks(){
+        if(manualScanning)return
+        manualScanning=true;manualScanResult=null;headerView();render()
+        watch.refresh{needsSource,message->runOnUiThread{
+            manualScanning=false
+            if(isDestroyed||isFinishing)return@runOnUiThread
+            manualScanResult=needsSource to message
+            // Never open a result dialog from an asynchronous callback. The
+            // share confirmation (or any other open decision) stays on top.
+            if(page==0){headerView();render()}
+        }}
+    }
     private fun headerView(){
         header.removeAllViews()
         val name=when(page){4->"录音";0->"任务";5->"客户";2->"设置";1->"历史补转";6->mask(watch.customers[browse.client]?.name?:"客户档案")
@@ -711,7 +799,9 @@ class MainActivity:Studio(){
                 5->addView(icon("plus","新建客户",inverse,accent){profileEditor()})
                 6->watch.customers[browse.client]?.let{p->addView(icon("more","管理客户"){manageProfile(p)})}
                 4->addView(icon("plus","导入录音",inverse,accent){launchImport()})
-                0->addView(icon("refresh","立即扫描",accent,sheet){watch.refresh();tip("正在检查录音来源")})
+                0->addView(button(if(manualScanning)"扫描中…" else "扫描录音"){scanFromTasks()}.apply{
+                    isEnabled=!manualScanning
+                })
                 3->if(doc!=null&&!busy){
                     addView(icon("share","导出转写稿"){exports()})
                     addView(icon("more","更多操作"){more()})
@@ -738,14 +828,14 @@ class MainActivity:Studio(){
     }
     private fun leave(){
         if(page==3){
-            pause();player?.release();player=null;ready=false;doc=null;uri=null;activeId=null;readerQuery=""
+            pause();releasePlayer();doc=null;uri=null;activeId=null;readerQuery=""
             raw=false;originalView=false;results.removeAllViews()
         }
         hideKeys()
         if(pages.back())redraw()else if(page!=4)tab(4)else moveTaskToBack(true)
     }
     private fun redraw(){
-        request++;controls.removeCallbacks(lookup);matches=emptyMap()
+        openingSaved++;request++;controls.removeCallbacks(lookup);matches=emptyMap()
         controls.removeAllViews();segmentBar=null
         library.removeAllViews()
         val margin=maxOf(dp(16),(resources.displayMetrics.widthPixels-dp(690))/2)
@@ -791,30 +881,58 @@ class MainActivity:Studio(){
     }
     private fun tip(s:String)=Toast.makeText(this,s,Toast.LENGTH_SHORT).show()
     private fun jump(ms:Int){
-        if(!ready){tip("原录音不可用，请检查文件夹授权");return}
+        if(!ready){tip(if(preparingAudio)"正在准备回听，请稍后再点" else "原录音不可用，请检查文件夹授权");return}
         highlight(ms);player?.apply{seekTo(ms.coerceIn(0,duration).toLong(),MediaPlayer.SEEK_CLOSEST);start();adjustSpeed()};setPlaying(true)
     }
     private fun pause(){if(ready&&player?.isPlaying==true)player?.pause();setPlaying(false)}
-    private fun load(u:Uri){
-        ready=false;player?.release()
+    private fun releasePlayer(){
+        playbackGeneration++;preparingAudio=false;ready=false
+        player?.release();player=null
+    }
+    private fun load(u:Uri,savedName:String?=null){
+        releasePlayer()
         seek.progress=0;time.text="00:00";setPlaying(false)
         activeId=null;originalView=false;focusIndex=0;uri=u;doc=null;results.removeAllViews();progress.progress=0
-        val selected=runCatching{contentResolver.query(u,arrayOf(OpenableColumns.DISPLAY_NAME),null,null,null)?.use{
+        val selected=savedName?:runCatching{contentResolver.query(u,arrayOf(OpenableColumns.DISPLAY_NAME),null,null,null)?.use{
             if(it.moveToFirst())it.getString(0)else null
         }}.getOrNull()?:"已选择录音"
         singleOriginal=null;fileName=selected;file.text=mask(selected);status.text="准备就绪。电话可选双人，会议可指定人数。"
-        player=MediaPlayer()
-        try{
-            player!!.apply{
-                setOnPreparedListener{p->
-                    ready=true;seek.max=p.duration.coerceAtLeast(1)
+        val generation=playbackGeneration
+        preparingAudio=true
+        fun failed(){
+            if(generation!=playbackGeneration||isDestroyed||isFinishing)return
+            releasePlayer();tip("这个文件无法预听")
+            if(page==3)chrome()
+        }
+        fun prepare(source:MediaPlayer.()->Unit){
+            if(generation!=playbackGeneration||isDestroyed||isFinishing)return
+            try{
+                val p=MediaPlayer()
+                player=p
+                p.setOnPreparedListener{
+                    if(p!==player)return@setOnPreparedListener
+                    preparingAudio=false;ready=true;seek.max=p.duration.coerceAtLeast(1)
                     endTime.text=stamp(p.duration);if(page==3)chrome()
                 }
-                setOnCompletionListener{setPlaying(false);seek.progress=0;time.text="00:00";highlight(-1)}
-                setOnErrorListener{_,_,_->ready=false;tip("无法预听此音频");true}
-                setDataSource(this@MainActivity,u);prepareAsync()
+                p.setOnCompletionListener{
+                    if(p===player){setPlaying(false);seek.progress=0;time.text="00:00";highlight(-1)}
+                }
+                p.setOnErrorListener{_,_,_->failed();true}
+                p.source();p.prepareAsync()
+            }catch(_:Exception){failed()}
+        }
+        if(savedName==null){prepare{setDataSource(this@MainActivity,u)};return}
+        // A saved text must not wait for the original audio provider. Open the
+        // descriptor off the UI thread; keep all MediaPlayer calls on the UI thread.
+        val resolver=applicationContext.contentResolver
+        worker.execute{
+            if(generation!=playbackGeneration)return@execute
+            val fd=runCatching{resolver.openAssetFileDescriptor(u,"r")}.getOrNull()
+            runOnUiThread{
+                try{if(fd==null)failed() else prepare{setDataSource(fd)}}
+                finally{runCatching{fd?.close()}}
             }
-        }catch(_:Exception){tip("这个文件无法预听")}
+        }
     }
     private fun launch(){
         val source=uri?:run{tip("请先选择一条录音");return}
@@ -926,7 +1044,7 @@ class MainActivity:Studio(){
         status.pad(0,12);who.isEnabled=!busy;route.isEnabled=!busy
         dock.removeAllViews()
         if(ready)dock.addView(audio)
-        else if(uri==null&&doc!=null)dock.addView(txt("原录音不可用，仍可阅读和导出文字。",14,gray).apply{pad(18,12)})
+        else if(doc!=null)dock.addView(txt(if(preparingAudio)"正在准备回听…" else "原录音不可用，仍可阅读和导出文字。",14,gray).apply{pad(18,12)})
     }
     private fun display(){
         if(page!=3)return
@@ -1136,7 +1254,7 @@ class MainActivity:Studio(){
         super.onStart();watch.attach(owner);root.post(poll)
     }
     override fun onStop(){
-        previewDialog?.dismiss();stopSample();watch.detach(owner);root.removeCallbacks(poll);super.onStop()
+        openingSaved++;previewDialog?.dismiss();stopSample();watch.detach(owner);root.removeCallbacks(poll);super.onStop()
     }
     private fun confirm(question:String,action:()->Unit){
         android.app.AlertDialog.Builder(this).setMessage(question).setNegativeButton("取消",null)
@@ -1145,7 +1263,9 @@ class MainActivity:Studio(){
     private var requestedMinutes=30
     private fun askFolder(o:Origin){
         android.app.AlertDialog.Builder(this).setTitle("接入"+o.title)
-            .setMessage("小米常用位置\n"+o.folder+"\n\n在系统页面选择文件夹即可，即使看不到音频也能授权。若子目录选不了，可选 sound_recorder 后勾选来源。\n\n返回后请核对实际路径和扫描数量。已有文件需要在「历史补转」中勾选，新增录音自动转写。")
+            .setMessage(if(o==Origin.RECORDER)
+                "请选择录音所在的共享文件夹。旧版小米可能用 "+o.folder+"；新版录音若存于 Android/data，请回录音机分享，或在录音机导出到 Documents 等共享目录。"
+                else "小米常用位置\n"+o.folder+"\n\n在系统页面选择文件夹即可，即使看不到音频也能授权。若子目录选不了，可选 sound_recorder 后勾选来源。\n\n返回后请核对实际路径和扫描数量。已有文件需要在「历史补转」中勾选，新增录音自动转写。")
             .setNegativeButton("取消",null).setPositiveButton("选文件夹"){_,_->pick(o)}.show()
     }
     private fun since(t:Long)=if(t<=0)"暂无记录" else java.text.SimpleDateFormat("MM-dd HH:mm:ss",Locale.CHINA).format(java.util.Date(t))
@@ -1282,13 +1402,14 @@ class MainActivity:Studio(){
     }
     private fun openSaved(t:Item){
         if(busy){tip("请先等待单条转写结束");return}
-        val origin=browse
+        val origin=browse;val ticket=++openingSaved
         watch.read(t.id){result->runOnUiThread{
-            if(isDestroyed||isFinishing||busy||origin!==browse)return@runOnUiThread
+            if(isDestroyed||isFinishing||busy||origin!==browse||ticket!=openingSaved)return@runOnUiThread
             if(result==null){tip("无法读取保存的转写稿");return@runOnUiThread}
-            readerQuery=phrase;push(3)
-            if(t.present)load(Uri.parse(t.file.uri))else{
-                ready=false;player?.release();player=null;uri=null;file.text=mask(t.file.name)
+            readerQuery=phrase
+            val source=watch.audioUri(t)
+            if(source!=null)load(source,t.file.name)else{
+                releasePlayer();uri=null;file.text=mask(t.file.name)
                 seek.progress=0;setPlaying(false);time.text="00:00"
             }
             activeId=t.id;originalView=false;fileName=t.file.name
@@ -1298,7 +1419,7 @@ class MainActivity:Studio(){
             who.setSelection(t.origin.people);route.setSelection(0)
             progress.progress=100;doc=result;raw=false
             status.text=if(t.present)"已保存的转写稿 · 可点段落回听" else "已保存的转写稿 · 原录音已变化或不可访问"
-            display()
+            push(3)
         }}
     }
     private fun sources(s:WatchState){
@@ -1312,14 +1433,13 @@ class MainActivity:Studio(){
         val list=group()
         for(o in Origin.values()){
             val f=s.snapshot.folders[o]
-            val count=s.snapshot.items.count{it.origin==o&&it.present&&!it.standalone}
             val detail=when{
                 s.checking==o->"正在检查所选目录…"
                 f==null->"未接入"
                 !f.enabled->actualPath(f)+"\n自动转写已关闭"
                 s.errors[o]!=null->actualPath(f)+"\n"+s.errors[o]
                 s.times[o]==null->actualPath(f)+"\n正在扫描…"
-                else->actualPath(f)+"\n"+(if(count==0)"本层没有支持的录音" else "已发现 "+count+" 条")+" · "+clock.format(java.util.Date(s.times.getValue(o)))
+                else->actualPath(f)+"\n"+(s.sourceDetails[o]?:"已扫描")+" · "+clock.format(java.util.Date(s.times.getValue(o)))
             }
             list.entry(sourceIcon(o),o.title,detail,
                 when{ s.checking==o->"检查中";f==null->"选文件夹";!f.enabled->"已关闭";o in s.errors->"需检查";else->"已开启"}){
@@ -1336,7 +1456,8 @@ class MainActivity:Studio(){
                 }
             }
         }
-        library.addView(txt("只处理所选文件夹内的新增录音。微信共用目录中来源不明的文件，需在历史补转中确认。",14,gray).apply{pad(6,10)})
+        library.addView(txt("自动扫描只处理所选共享文件夹的新增录音。微信共用目录中来源不明的文件，需在历史补转中确认。",14,gray).apply{pad(6,10)})
+        group().entry("wave","普通录音找不到？","新版小米的 Android/data 无法授权。从录音机分享一条，或导出到共享文件夹。","查看"){shareHelp()}
         section("转写偏好")
         group().apply{
             addView(Switch(this@MainActivity).apply{
@@ -1365,22 +1486,15 @@ class MainActivity:Studio(){
         library.addView(txt("小米 14 实测仅靠定期扫描可能在锁屏约 1 分钟后被停止。需要锁屏转写时请开启持续扫描。点通知可停止，重开应用会补扫。",14,gray).apply{pad(6,8)})
         section("隐私")
         library.addView(txt("录音和文字仅在本机处理。通讯录匹配需单独授权，可随时在客户页关闭。导出后请妥善保管文件。",14,gray).apply{pad(6,4)})
-        library.addView(txt("听叙  0.5.2",13,gray).apply{gravity=Gravity.CENTER;pad(0,22)})
+        library.addView(txt("听叙  0.5.6",13,gray).apply{gravity=Gravity.CENTER;pad(0,22)})
     }
     private fun batch(){
         val ids=selectedIds.toSet()
         if(ids.isEmpty())return
-        val target=browse
-        bulk?.isEnabled=false;bulk?.text="正在统计时长…"
-        watch.preview(ids){count,ms,missing->runOnUiThread{
-            if(!isDestroyed&&page==1&&browse===target){
-                syncBulk()
-                if(ids!=selectedIds){tip("所选录音已变化，请重新确认");return@runOnUiThread}
-                confirm("补转 "+count+" 条，共 "+(ms/60000)+" 分 "+(ms/1000%60)+" 秒"+(if(missing>0)"（另有 "+missing+" 条时长未知）" else "")+"？"){
-                    watch.request(ids);selectedIds.clear();tab(0)
-                }
-            }
-        }}
+        confirm("补转已选的 "+ids.size+" 条录音？\n\n确认后加入队列，原录音会保留。"){
+            if(ids!=selectedIds){tip("所选录音已变化，请重新确认");return@confirm}
+            watch.request(ids);selectedIds.clear();tab(0)
+        }
     }
     private fun syncBulk(){
         bulk?.apply{
@@ -1444,6 +1558,18 @@ class MainActivity:Studio(){
         val active=all.filter{it.stage in listOf(Stage.SETTLING,Stage.RUNNING,Stage.QUEUED)}.sortedBy{it.stage!=Stage.RUNNING}
         val failed=all.filter{it.stage==Stage.FAILED||it.stage==Stage.SKIPPED}
         val done=all.filter{it.stage==Stage.DONE}
+        manualScanResult?.let{(needsSource,message)->
+            group().apply{
+                pad(12,6)
+                addView(row().apply{
+                    cell(txt("录音扫描结果",15,ink,true))
+                    addView(button("收起"){manualScanResult=null;render()})
+                })
+                addView(txt(message,14,gray).apply{pad(4,6)})
+                if(needsSource)addView(button("去设置"){tab(2)})
+            }
+            library.gap(10)
+        }
         group().entry("history","历史补转","选择之前保存的录音",old.size.toString()+" 条"){push(1)}
         if(s.snapshot.folders.values.none{it.enabled}){
             library.gap(10);group().entry("folder","设置自动转写","为新录音选择文件夹"){tab(2)}
@@ -1457,7 +1583,9 @@ class MainActivity:Studio(){
                 if(active.any{it.manual})cell(button("取消补转"){confirm("取消全部历史补转？会保留原录音。"){watch.cancelBatch()}}.apply{setTextColor(danger)})
             })
         }
-        if(watch.chargeOnly&&active.any{it.manual})library.addView(txt("仅充电时补转历史录音",14,gray))
+        val waitForHistory=watch.historyWait()
+        if(waitForHistory=="等待充电"&&active.any{it.manual})
+            library.addView(button("仅充电时补转 · 去设置"){tab(2)})
         if(all.isEmpty()){
             empty("check","暂无转写任务","新任务会显示在这里，完成后可在录音页阅读。")
             library.addView(button("导入录音"){launchImport()});return
@@ -1467,7 +1595,7 @@ class MainActivity:Studio(){
             section(label+"   "+items.size)
             val g=group()
             for(t in items.take(limit)){
-                val meta=(if(t.standalone)"手动导入" else t.origin.title)+" · "+date.format(java.util.Date(t.file.modified))
+                val meta=t.sourceLabel+" · "+date.format(java.util.Date(t.file.modified))
                 if(t.stage==Stage.DONE){g.entry(sourceIcon(t.origin),headline(t),meta){openSaved(t)};continue}
                 if(g.childCount>0)g.rule(12)
                 g.addView(row().apply{
@@ -1476,11 +1604,20 @@ class MainActivity:Studio(){
                         addView(txt(headline(t),17,ink,true).apply{trimTo(2)})
                         addView(txt(meta,13,gray))
                         if(t.stage==Stage.RUNNING){activeProgress=txt(watch.progress,14,accent,true);addView(activeProgress)}
-                        else addView(txt(listOf(t.stage.label,t.note).filter{it.isNotBlank()}.joinToString(" · "),14,if(t.stage==Stage.FAILED)orange else accent))
+                        else {
+                            val wait=if(!t.shared&&t.stage in listOf(Stage.QUEUED,Stage.SETTLING))
+                                s.errors[t.origin] ?: (if(t.manual)waitForHistory else null)
+                            else null
+                            addView(txt(listOfNotNull(t.stage.label,wait,t.note.takeIf{it.isNotBlank()}).distinct()
+                                .joinToString(" · "),14,if(t.stage==Stage.FAILED||wait!=null)orange else accent))
+                        }
                         if(t.retryAt>System.currentTimeMillis()&&t.stage!=Stage.FAILED)addView(txt("重试时间  "+clock.format(java.util.Date(t.retryAt)),13,orange))
                         if(t.file.size<=0)addView(txt("请等待录音保存，或单独导入。",13,orange))
                     })
-                    if(t.stage in listOf(Stage.FAILED,Stage.SKIPPED))addView(button("重试"){watch.request(setOf(t.id))})
+                    if(t.stage in listOf(Stage.FAILED,Stage.SKIPPED)){
+                        if(t.present)addView(button("重试"){watch.request(setOf(t.id))})
+                        if(t.shared)addView(button("移除"){confirm("移除听叙中的导入副本？来源录音不变。"){watch.remove(t.id)}})
+                    }
                     else addView(button("取消"){confirm("取消这条转写任务？原始录音会保留。"){watch.cancel(t.id)}})
                 })
             }
@@ -1515,6 +1652,6 @@ class MainActivity:Studio(){
     override fun onPause(){pause();super.onPause()}
     override fun onDestroy(){
         cancel=true;worker.shutdownNow()
-        root.removeCallbacks(updateTime);ready=false;player?.release();super.onDestroy()
+        sharePrompt?.dismiss();root.removeCallbacks(updateTime);releasePlayer();super.onDestroy()
     }
 }

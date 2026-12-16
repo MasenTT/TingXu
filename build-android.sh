@@ -33,7 +33,7 @@ else
 fi
 zip -q -1 base.apk assets/models/*
 "$BT/zipalign" -f -P 16 4 base.apk aligned.apk
-OUT="../TingXu-Lab-0.5.2-arm64.apk"
+OUT="../TingXu-Lab-0.5.6-arm64.apk"
 "$BT/apksigner" sign --ks "$HOME/.android/debug.keystore" --ks-key-alias androiddebugkey --ks-pass pass:android --out "$OUT" aligned.apk
 "$BT/apksigner" verify --verbose "$OUT"
 "$BT/aapt2" dump badging "$OUT" | head -20 || true
