@@ -17,6 +17,7 @@ class Native(val emit: (Int,String)->Boolean) {
         }
     }
     fun progress(p:Int,label:String):Boolean = emit(p,label)
+    external fun releaseIdleModel()
     external fun convert(a:String,b:String,rate:Int,ch:Int)
     external fun analyze(dir:String,pcm:String,ch:Int,people:Int,mode:Int):ByteArray
 }

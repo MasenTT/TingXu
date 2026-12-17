@@ -19,7 +19,134 @@ class MainActivity:Studio(){
     private val phrase get()=browse.query
     private var limit:Int get()=browse.limit
         set(value){browse.limit=value}
-    private var readerQuery=""
+    private lateinit var readerNav:LinearLayout
+    private var readerFilter=ReaderFilter()
+    private var pinnedHit=0
+    private var windowStart=0
+    private fun cardAt(index:Int)=cards.getOrNull(index-windowStart)
+    private fun focusCard(index:Int){
+        val d=doc?:return
+        val count=d.getJSONArray("turns").length()
+        if(count==0)return
+        val target=index.coerceIn(0,count-1)
+        remember(target)
+        if(cardAt(target)==null)display()
+        else cardAt(target)?.let{v->v.post{if(v.isAttachedToWindow&&doc===d)scroll.scrollTo(0,results.top+v.top)}}
+    }
+    private fun findInReader(){
+        val d=doc?:return
+        if(page!=3||busy||raw)return
+        readerSheet(d,readerFilter){hit,filter->
+            if(doc!==d||page!=3||isDestroyed||isFinishing)return@readerSheet
+            readerFilter=filter;pinnedHit=hit.line.index
+            remember(pinnedHit);display()
+        }
+    }
+    private fun readerStrip(d:JSONObject){
+        if(!readerFilter.active||raw||busy)return
+        val hits=ReaderGuide.hits(readerLines(d),readerFilter)
+        val indexes=hits.map{it.line.index}
+        val pos=indexes.indexOf(pinnedHit).let{if(it<0)0 else it}
+        val hit=hits.getOrNull(pos)
+        if(hit!=null)pinnedHit=hit.line.index
+        fun step(forward:Boolean){
+            val next=ReaderGuide.next(indexes,pinnedHit,forward)?:return
+            pinnedHit=next;remember(next);display()
+        }
+        val label=when{
+            hit==null->"无匹配，重新查找"
+            readerFilter.leads->stamp(hit.line.start)
+            readerFilter.needle.isNotEmpty()->readerFilter.needle
+            else->readerFilter.speaker?.let{Edits.name(d,it)}?:"原话"
+        }
+        readerNav.visibility=View.VISIBLE
+        readerNav.addView(row().apply{
+            background=bg(soft,14)
+            if(hits.size>1)addView(icon("back","上一处匹配"){step(false)})
+            cell(txt(if(hit==null)label else (pos+1).toString()+"/"+hits.size+"  "+label,15,accent,true).apply{
+                minHeight=dp(48);gravity=Gravity.CENTER_VERTICAL;pad(8,4);trimTo();tap{findInReader()}
+            })
+            if(hit!=null&&readerFilter.leads&&!originalView)addView(button("记跟进"){addFollowUp(hit)})
+            if(hits.size>1)addView(icon("next","下一处匹配"){step(true)})
+            addView(icon("clear","退出查找",gray){readerFilter=ReaderFilter();display()})
+        })
+    }
+    private fun addFollowUp(hit:ReaderHit){
+        val d=doc?:return
+        val id=activeId
+        if(id==null){tip("请先把这篇转写稿保存到录音页");return}
+        val uid=watch.summaries[id]?.uid.orEmpty()
+        val person=watch.customers[uid]
+        if(person==null){
+            val item=watch.state.snapshot.items.firstOrNull{it.id==id}?:return
+            confirm("这条录音还没有关联客户。先选择客户，再回到原话记跟进？"){link(item)}
+            return
+        }
+        if(originalView||busy||page!=3)return
+        val key=TimelineKey(TimelineOrigin.RECORDING,id)
+        val who=Edits.name(d,hit.line.speaker)
+        val whenLabel=stamp(hit.line.start)
+        watch.readTimeline(uid){timeline->runOnUiThread{
+            if(isDestroyed||isFinishing||page!=3||doc!==d||id!=activeId)return@runOnUiThread
+            if(timeline==null||watch.summaries[id]?.uid!=uid){tip("请重新确认客户关联");return@runOnUiThread}
+            val before=timeline.followUps[key]
+            val combined=ReaderGuide.note(before?.note.orEmpty(),who,whenLabel,hit.quote)
+            if(before!=null&&combined==before.note){tip("这条原话已在跟进备注中");return@runOnUiThread}
+            val note=field(combined,"填写待跟进事项").apply{minLines=2;maxLines=7}
+            val content=panelBody().apply{
+                addView(txt(mask(person.name)+"  ·  "+whenLabel+"  ·  "+who,15,accent,true))
+                addView(txt(if(before==null)"核对后保存到客户时间线，不会发送给对方。" else
+                    "保留原备注并追加，保存后标为待跟进。",14,gray));gap(8)
+                addView(note)
+            }
+            val dialog=android.app.AlertDialog.Builder(this).setTitle("确认跟进事项")
+                .setView(ScrollView(this).apply{addView(content)})
+                .setNegativeButton("取消",null).setPositiveButton("保存跟进",null).show()
+            val save=dialog.getButton(-1)
+            save.setOnClickListener{
+                val text=note.text.toString().trim()
+                if(text.isBlank()||text.length>300){note.error="备注共 "+text.length+" 字，请保留 1 到 300 字";return@setOnClickListener}
+                save.isEnabled=false
+                watch.appendFollowUp(uid,key,before,text){ok->runOnUiThread saved@{
+                    if(isDestroyed||isFinishing)return@saved
+                    if(ok){dialog.dismiss();tip("已保存到客户时间线")}
+                    else{save.isEnabled=true;note.error="保存失败，请重新核对客户与原备注"}
+                }}
+            }
+        }}
+    }
+    private fun showReview(d:JSONObject){
+        val alerts=d.getJSONArray("review")
+        val overlap=d.getJSONArray("overlap")
+        val lines=readerLines(d)
+        val labels=(0 until alerts.length()).map{n->
+            val r=alerts.getJSONArray(n)
+            val a=r.getInt(0);val b=r.getInt(1);val who=r.optInt(2,-1)
+            val simultaneous=(0 until overlap.length()).any{i->
+                val ov=overlap.getJSONArray(i);ov.getInt(0)<b&&ov.getInt(1)>a
+            }
+            val title=when{
+                simultaneous->"重叠讲话"
+                who<0->"归属待确认"
+                else->Edits.name(d,who)+" · 核对原声"
+            }
+            val segment=lines.firstOrNull{it.end>a&&it.start<b&&(who<0||it.speaker==who)}
+                ?:lines.getOrNull(currentTurn(turnStarts,a).coerceAtLeast(0))
+            val quote=segment?.let{
+                val frac=((a-it.start).toDouble()/maxOf(1,it.end-it.start)).coerceIn(0.0,1.0)
+                val ix=(frac*it.text.length).toInt().coerceIn(0,(it.text.length-1).coerceAtLeast(0))
+                ReaderGuide.excerpt(it.text,it.text.getOrNull(ix)?.toString().orEmpty(),36)
+            }
+            stamp(a)+" – "+stamp(b)+"   "+title+(if(quote.isNullOrBlank())"" else "\n"+quote)
+        }
+        android.app.AlertDialog.Builder(this).setTitle("核对原声 · 提前半秒回听")
+            .setItems(labels.toTypedArray()){_,n->
+            if(page!=3||doc!==d)return@setItems
+            val t=alerts.getJSONArray(n).getInt(0)
+            focusCard(currentTurn(turnStarts,t).coerceAtLeast(0))
+            jump((t-500).coerceAtLeast(0))
+        }.setNegativeButton("关闭",null).show()
+    }
     private var matches=emptyMap<String,String>()
     private var request=0
     private lateinit var header:LinearLayout
@@ -134,7 +261,8 @@ class MainActivity:Studio(){
                     if(this@apply!==searchInput)return
                     browse.query=s.toString().trim();browse.y=0;request++;matches=emptyMap();limit=40
                     clear.visibility=if(phrase.isEmpty())View.GONE else View.VISIBLE
-                    controls.removeCallbacks(lookup);controls.postDelayed(lookup,160)
+                    controls.removeCallbacks(lookup)
+                    if(phrase.isEmpty())search() else controls.postDelayed(lookup,85)
                 }
             })
         }
@@ -286,9 +414,98 @@ class MainActivity:Studio(){
         if(maxOf(free.size,linked.size)>limit)library.addView(button("显示更多"){limit+=40;render()})
         library.addView(txt("只按已确认的完整手机号和微信标识自动归档。姓名相同不会合并。",14,gray).apply{pad(6,14)})
     }
+    private fun showCustomerTimeline(uid:String,query:String=""){
+        watch.readTimeline(uid){result->runOnUiThread{
+            if(isDestroyed||isFinishing||page!=6||browse.client!=uid)return@runOnUiThread
+            if(result==null){tip("无法读取此客户的时间线");return@runOnUiThread}
+            val customer=watch.customers[uid]?:return@runOnUiThread
+            val refs=watch.state.snapshot.items.filter{it.stage==Stage.DONE&&watch.summaries[it.id]?.uid==uid}.associateBy{it.id}
+            val recordings=refs.values.map{item->
+                TimelineEvent(TimelineKey(TimelineOrigin.RECORDING,item.id),item.file.modified.coerceAtLeast(0),
+                    headline(item).take(120).ifBlank{"录音"},watch.summaries[item.id]?.preview.orEmpty().take(4000))
+            }
+            val panel=panelBody()
+            val list=box()
+            val search=field(query,"搜标题、摘要、来源或跟进").apply{isSingleLine=true}
+            val dialog=android.app.AlertDialog.Builder(this).setTitle(mask(customer.name)+" · 时间线")
+                .setView(ScrollView(this).apply{addView(panel)})
+                .setNegativeButton("关闭",null).create()
+            panel.addView(txt("仅当前客户。微信和邮件是手工导入的合成样例，未连接真实账号。SIWX 不是完整聊天归档。录音搜索仅覆盖标题和摘要。",14,gray))
+            panel.addView(search)
+            panel.addView(button("导入合成样例"){
+                confirm("将两条合成样例导入当前客户「"+mask(customer.name)+"」？不会读取微信或邮件。"){
+                    watch.importTimelineExample(uid){count->runOnUiThread afterImport@{
+                        if(isDestroyed||isFinishing)return@afterImport
+                        if(count==null){tip("导入失败");return@afterImport}
+                        val q=search.text.toString()
+                        dialog.dismiss()
+                        tip(if(count==0)"样例已存在，无重复导入" else "已导入 "+count+" 条样例")
+                        showCustomerTimeline(uid,q)
+                    }}
+                }
+            })
+            panel.addView(list)
+            fun display(){
+                list.removeAllViews()
+                val found=result.rows(recordings,search.text.toString())
+                if(found.isEmpty())list.addView(txt("没有匹配记录",14,gray))
+                for(row in found.take(50)){
+                    val e=row.event
+                    val meta=(if(e.at>0)since(e.at) else "时间未知")+" · "+e.key.source.label
+                    list.addView(button(meta+"\n"+e.title.take(85)){
+                        showTimelineEvent(uid,row,refs[e.key.sourceId],updated={
+                            val q=search.text.toString()
+                            dialog.dismiss()
+                            showCustomerTimeline(uid,q)
+                        },open=open@{item,atMs->
+                            if(watch.summaries[item.id]?.uid!=uid)return@open
+                            dialog.dismiss()
+                            openSaved(item,atMs)
+                        })
+                    })
+                    row.followUp?.let{list.addView(txt((if(it.done)"已完成：" else "待跟进：")+it.note,14,gray))}
+                }
+                if(found.size>50)list.addView(txt("显示前 50 条，请缩小搜索范围。",14,gray))
+            }
+            search.addTextChangedListener(object:android.text.TextWatcher{
+                override fun beforeTextChanged(s:CharSequence?,start:Int,count:Int,after:Int){}
+                override fun onTextChanged(s:CharSequence?,start:Int,before:Int,count:Int){display()}
+                override fun afterTextChanged(s:android.text.Editable?){}
+            })
+            display();dialog.show()
+        }}
+    }
+
+    private fun showTimelineEvent(uid:String,row:TimelineRow,ref:Item?,updated:()->Unit,open:(Item,Int?)->Unit){
+        val e=row.event
+        val panel=panelBody()
+        panel.addView(txt(e.key.source.label+" · "+(if(e.at>0)since(e.at) else "时间未知"),14,gray))
+        panel.addView(txt("来源编号："+e.key.sourceId,13,gray))
+        panel.addView(txt(e.body.ifBlank{"暂无摘要"},16,ink))
+        val note=field(row.followUp?.note.orEmpty(),"填写或修订跟进备注")
+        val complete=CheckBox(this).apply{text="标记完成";isChecked=row.followUp?.done==true}
+        panel.addView(note);panel.addView(complete)
+        val dialog=android.app.AlertDialog.Builder(this).setTitle(e.title)
+            .setView(ScrollView(this).apply{addView(panel)})
+            .setNegativeButton("关闭",null).setPositiveButton("保存备注",null).create()
+        if(ref!=null){
+            val marker=ReaderGuide.sourceTime(row.followUp?.note.orEmpty())
+            panel.addView(button(if(marker==null)"打开转写稿" else "回到原话  "+stamp(marker)){dialog.dismiss();open(ref,marker)})
+        }
+        dialog.show()
+        dialog.getButton(-1).setOnClickListener{
+            val words=note.text.toString().trim()
+            if(words.length>300){note.error="最多 300 字";return@setOnClickListener}
+            watch.saveTimelineFollowUp(uid,e.key,words.takeIf{it.isNotBlank()}?.let{TimelineFollowUp(it,complete.isChecked)}){ok->runOnUiThread{
+                if(isDestroyed||isFinishing)return@runOnUiThread
+                if(ok){dialog.dismiss();updated()}else tip("保存失败，记录可能已解除关联")
+            }}
+        }
+    }
+
     private fun manageProfile(p:Customer){
         menu(mask(p.name+" · "+p.detail),listOf("编辑客户","删除档案并解除关联")){i->
-            if(i==0)profileEditor(p)else confirm("解除该客户的所有关联并删除档案？录音和文稿都会保留。"){
+            if(i==0)profileEditor(p)else confirm("删除该客户档案、时间线样例及跟进备注，并解除录音关联？录音和文稿都会保留。"){
                 watch.forgetProfile(p.id);leave()
             }
         }
@@ -321,6 +538,42 @@ class MainActivity:Studio(){
                 "\n\n首次发现   "+since(first)+"\n原稿生成   "+since(completed)+"\n"+(if(t.shared)"导入时间" else "文件修改")+"   "+since(t.file.modified))
                 .setPositiveButton("完成",null).show()
         }}
+    }
+    private val microphone by lazy{ForegroundMic(this)}
+    private var micBanner:TextView?=null
+    private var micSaving=false
+    private fun micStart(){
+        if(busy||pressedSave||micSaving||microphone.active||!hasWindowFocus())return
+        if(checkSelfPermission(android.Manifest.permission.RECORD_AUDIO)!=android.content.pm.PackageManager.PERMISSION_GRANTED){
+            requestPermissions(arrayOf(android.Manifest.permission.RECORD_AUDIO),74)
+            return
+        }
+        pause()
+        val result=runCatching{
+            microphone.start(atLimit={micStop(true,atLimit=true)},onError={micBanner?.visibility=View.GONE;tip("录音设备中断，未保存这段录音")})
+            micBanner?.apply{text="录音中 · 停止并保存";visibility=View.VISIBLE}
+        }
+        if(result.isFailure)tip(result.exceptionOrNull()?.message?:"无法打开麦克风")
+    }
+    private fun micStop(save:Boolean,atLimit:Boolean=false){
+        if(!microphone.active)return
+        val file=microphone.stop(save,atLimit)
+        micBanner?.visibility=View.GONE
+        if(!save)return
+        if(file==null){tip("录音过短或未成功保存");return}
+        micSaving=true
+        micBanner?.apply{text="正在保存本机录音…";visibility=View.VISIBLE}
+        watch.receiveMic(file){ok,message->runOnUiThread{
+            micSaving=false
+            if(isDestroyed||isFinishing)return@runOnUiThread
+            micBanner?.visibility=View.GONE
+            tip(message)
+            if(ok&&page==4)tab(0)
+        }}
+    }
+    override fun onWindowFocusChanged(hasFocus:Boolean){
+        super.onWindowFocusChanged(hasFocus)
+        if(!hasFocus)micStop(false)
     }
     private fun launchImport(){
         if(busy||pressedSave)return
@@ -375,7 +628,9 @@ class MainActivity:Studio(){
                         cell(txt(headline(t),18,ink,true).apply{trimTo(if(large)2 else 1)})
                     })
                     val preview=matches[t.id]?:m?.preview?:t.note
-                    if(preview.isNotBlank())addView(txt(mask(preview.replace('\n',' ')),15,gray).apply{trimTo(2)})
+                    if(preview.isNotBlank())addView(txt("",15,gray).apply{
+                        text=emphasis(mask(preview.replace('\n',' ')),phrase);trimTo(2)
+                    })
                     addView(row().apply{
                         addView(glyph(sourceIcon(t.origin),gray,15));gap(5)
                         cell(txt(meta.joinToString("  ·  "),13,if(!done)accent else gray))
@@ -424,7 +679,8 @@ class MainActivity:Studio(){
         if(id!=null)watch.edit(id,d.toString())else tip("修改在本次会话保留，可保存到录音页")
         raw=false;display()
     }
-    private fun editTurn(index:Int,suggestion:String?=null){
+    private fun editTurn(index:Int,proposals:List<Pair<String,String>> = emptyList()){
+        val suggestion=proposals.firstOrNull()?.second
         val d=doc?:return
         if(busy){tip("请等待转写完成");return}
         if(originalView){tip("机器原稿只读");return}
@@ -443,7 +699,25 @@ class MainActivity:Studio(){
         }
         val panel=panelBody()
         if(suggestion!=null)panel.addView(txt("原句  "+t.getString("text"),14,gray))
-        if(suggestion!=null)panel.addView(txt("下方为局部重转候选，请复听后确认。",14,orange))
+        if(suggestion!=null){
+            panel.addView(txt("局部重转候选 · 回听并确认后才替换原句",14,orange))
+            if(proposals.size>1){
+                val buttons=row()
+                val options=mutableListOf<TextView>()
+                fun choose(n:Int){
+                    val value=proposals[n].second
+                    words.setText(value);words.setSelection(value.length)
+                    options.forEachIndexed{i,v->
+                        v.isSelected=i==n;v.background=bg(if(i==n)soft else Color.TRANSPARENT,12)
+                    }
+                }
+                proposals.forEachIndexed{i,p->
+                    val b=button(p.first){choose(i)}
+                    options.add(b);buttons.cell(b)
+                }
+                panel.addView(buttons);choose(0)
+            }else panel.addView(txt("仅有一种不同结果",13,gray))
+        }
         panel.addView(txt("说话人",14,gray));panel.addView(person);panel.addView(words);panel.gap(10)
         val dialog=android.app.AlertDialog.Builder(this).setTitle("核对原话   "+stamp(a)).setView(ScrollView(this).apply{addView(panel)})
             .setNegativeButton("关闭",null).create()
@@ -477,22 +751,37 @@ class MainActivity:Studio(){
         if(separate&&channel<0){tip("此段未定位到独立声道");return}
         busy=true;cancel=false;select.isEnabled=false;start.text="停止转写";pause();chrome();scroll.scrollTo(0,0)
         worker.submit{
+            val proposals=linkedMapOf<String,String>()
+            var failure:String?=null
             try{
                 val candidate=LocalEngine.run(applicationContext,source,if(separate)2 else 1,if(separate)1 else 0,
                     maxOf(0,a-180) until (b+300)){p,label->
                     runOnUiThread{status.text="局部重转 · $label $p%"};!cancel
                 }
-                val text=if(separate){
-                    val tracks=candidate.getJSONArray("rawTracks")
-                    (0 until tracks.length()).map{tracks.getJSONObject(it)}.first{it.getInt("channel")==channel}.getString("text")
-                }else candidate.getString("raw")
-                runOnUiThread{
-                    if(!cancel&&!isDestroyed&&doc===old){
-                        if(text.isBlank())tip("没有可用候选")else editTurn(index,text)
-                    }
+                fun add(result:JSONObject,label:String){
+                    val text=if(separate){
+                        val tracks=result.getJSONArray("rawTracks")
+                        (0 until tracks.length()).map{tracks.getJSONObject(it)}
+                            .firstOrNull{it.getInt("channel")==channel}?.getString("text").orEmpty()
+                    }else result.getString("raw")
+                    if(text.isNotBlank()&&text !in proposals.values)proposals[label]=text
                 }
-            }catch(e:Exception){runOnUiThread{tip(e.message?:"局部重转失败")}}
-            finally{runOnUiThread{busy=false;select.isEnabled=true;start.text="开始转写";status.text="原稿保留，确认后才更新";chrome()}}
+                add(candidate,"原速")
+                val extra=candidate.optJSONArray("localProposals")
+                if(extra!=null)for(i in 0 until extra.length()){
+                    val result=extra.getJSONObject(i)
+                    add(result,if(result.getInt("inputRate")<16000)"稍慢" else "稍快")
+                }
+            }catch(e:Exception){failure=e.message?:"局部重转失败"}
+            finally{runOnUiThread done@{
+                if(isDestroyed||isFinishing)return@done
+                // Clear busy *before* opening the editor; otherwise its guard
+                // rejects the completed retry and silently loses the candidate.
+                busy=false;select.isEnabled=true;start.text="开始转写"
+                status.text="原稿保留，确认后才更新";chrome()
+                if(cancel||doc!==old||page!=3)return@done
+                if(proposals.isEmpty())tip(failure?:"没有可用候选")else editTurn(index,proposals.toList())
+            }}
         }
     }
     private fun personMenu(id:Int){
@@ -552,6 +841,7 @@ class MainActivity:Studio(){
     private var pendingExport:java.io.File?=null
     private var expectedBytes=0L
     private var preparingExport=false
+    private val backupActions by lazy{BackupActions(this)}
     private var initialShareAnswered=false
     private var receivingShare=false
     private var shareStatus:String?=null
@@ -559,6 +849,7 @@ class MainActivity:Studio(){
     private var sharePrompt:android.app.AlertDialog?=null
     override fun onSaveInstanceState(outState:Bundle){
         super.onSaveInstanceState(outState)
+        backupActions.saveState(outState)
         outState.putBoolean("initialShareAnswered",initialShareAnswered)
         pendingExport?.let{
             outState.putString("exportName",it.name)
@@ -600,11 +891,16 @@ class MainActivity:Studio(){
             insets
         }
         header=row();root.addView(header)
+        readerNav=box().apply{visibility=View.GONE;pad(12,3)};root.addView(readerNav)
         shareBanner=txt("",14,accent).apply{
             pad(18,8);accessibilityLiveRegion=View.ACCESSIBILITY_LIVE_REGION_POLITE
             setOnClickListener{if(!receivingShare)setShareStatus(null)}
         }
         root.addView(shareBanner);setShareStatus(shareStatus)
+        micBanner=button("录音中 · 停止并保存",true){micStop(true)}.apply{
+            if(micSaving)text="正在保存本机录音…"
+            visibility=if(microphone.active||micSaving)View.VISIBLE else View.GONE
+        }.also{root.addView(it)}
         scroll=ScrollView(this).apply{isVerticalScrollBarEnabled=false}
         root.addView(scroll,LinearLayout.LayoutParams(-1,0,1f))
         body=box()
@@ -668,9 +964,7 @@ class MainActivity:Studio(){
                 locate=icon("locate","定位当前播放段",accent){
                     if(turnStarts.isNotEmpty()){
                         val i=currentTurn(turnStarts,seek.progress).coerceAtLeast(0)
-                        remember(i)
-                        if(i>=cards.size)display()
-                        cards.getOrNull(i)?.let{target->target.post{scroll.scrollTo(0,results.top+target.top)}}
+                        focusCard(i)
                     }
                 }
                 cell(row().apply{gravity=Gravity.CENTER;addView(locate)})
@@ -691,6 +985,7 @@ class MainActivity:Studio(){
     }
     override fun onCreate(b:Bundle?){
         super.onCreate(b)
+        backupActions.restore(b)
         b?.getString("exportName")?.takeIf{it.matches(Regex("export-[0-9]+[.]tmp"))}?.let{
             pendingExport=java.io.File(cacheDir,it)
             expectedBytes=b.getLong("exportSize")
@@ -759,7 +1054,7 @@ class MainActivity:Studio(){
             .setPositiveButton("选择共享目录"){_,_->pick(Origin.RECORDER,true)}.show()
     }
     override fun onConfigurationChanged(newConfig:android.content.res.Configuration){
-        super.onConfigurationChanged(newConfig)
+        micStop(false);super.onConfigurationChanged(newConfig)
         val n=who.selectedItemPosition;val m=route.selectedItemPosition
         val oldStatus=status.text;val oldFile=file.text;val oldProgress=progress.progress
         browse.y=scroll.scrollY
@@ -771,7 +1066,7 @@ class MainActivity:Studio(){
     }
     private fun importFile(u:Uri){
         if(page!=3)push(3)
-        who.setSelection(0);route.setSelection(0);readerQuery="";load(u);display()
+        who.setSelection(0);route.setSelection(0);readerFilter=ReaderFilter();pinnedHit=0;load(u);display()
     }
     private var manualScanning=false
     private var manualScanResult:Pair<Boolean,String>?=null
@@ -798,11 +1093,15 @@ class MainActivity:Studio(){
             when(page){
                 5->addView(icon("plus","新建客户",inverse,accent){profileEditor()})
                 6->watch.customers[browse.client]?.let{p->addView(icon("more","管理客户"){manageProfile(p)})}
-                4->addView(icon("plus","导入录音",inverse,accent){launchImport()})
+                4->{
+                    addView(button("开始录音"){micStart()})
+                    addView(icon("plus","导入录音",inverse,accent){launchImport()})
+                }
                 0->addView(button(if(manualScanning)"扫描中…" else "扫描录音"){scanFromTasks()}.apply{
                     isEnabled=!manualScanning
                 })
                 3->if(doc!=null&&!busy){
+                    if(!raw)addView(icon("search","查找原话"){findInReader()})
                     addView(icon("share","导出转写稿"){exports()})
                     addView(icon("more","更多操作"){more()})
                 }
@@ -828,14 +1127,15 @@ class MainActivity:Studio(){
     }
     private fun leave(){
         if(page==3){
-            pause();releasePlayer();doc=null;uri=null;activeId=null;readerQuery=""
-            raw=false;originalView=false;results.removeAllViews()
+            pause();releasePlayer();doc=null;uri=null;activeId=null;readerFilter=ReaderFilter();pinnedHit=0
+            raw=false;originalView=false;results.removeAllViews();cards.clear();turnStarts=IntArray(0)
         }
         hideKeys()
         if(pages.back())redraw()else if(page!=4)tab(4)else moveTaskToBack(true)
     }
     private fun redraw(){
         openingSaved++;request++;controls.removeCallbacks(lookup);matches=emptyMap()
+        readerNav.visibility=View.GONE;readerNav.removeAllViews()
         controls.removeAllViews();segmentBar=null
         library.removeAllViews()
         val margin=maxOf(dp(16),(resources.displayMetrics.widthPixels-dp(690))/2)
@@ -885,7 +1185,17 @@ class MainActivity:Studio(){
         highlight(ms);player?.apply{seekTo(ms.coerceIn(0,duration).toLong(),MediaPlayer.SEEK_CLOSEST);start();adjustSpeed()};setPlaying(true)
     }
     private fun pause(){if(ready&&player?.isPlaying==true)player?.pause();setPlaying(false)}
+    private var channelMode=0
+    private fun monitor(channel:Int){
+        if(!ready||channel !in 0..2)return
+        val audioPlayer=player?:return
+        runCatching{
+            audioPlayer.setVolume(if(channel==2)0f else 1f,if(channel==1)0f else 1f)
+            channelMode=channel
+        }.onFailure{tip("当前输出不支持切换声道")}
+    }
     private fun releasePlayer(){
+        channelMode=0
         playbackGeneration++;preparingAudio=false;ready=false
         player?.release();player=null
     }
@@ -1010,6 +1320,11 @@ class MainActivity:Studio(){
                 }
             }
         }
+        actions["导出加密备份"]={
+            val item=watch.state.snapshot.items.firstOrNull{it.id==id}
+            backupActions.export(d.toString(),fileName,item?.sourceLabel?:"手动导入",
+                item?.file?.modified?.takeIf{it>0}?:System.currentTimeMillis(),uri,item?.file?.size?.takeIf{it>0})
+        }
         actions[if(raw)"查看分人对话" else "查看未断句原文"]={raw=!raw;display();scroll.scrollTo(0,0)}
         if(uri!=null&&!originalView)actions["重新转写整条录音"]={
             val people=options("自动估计人数","单人","双人电话","三人","四人","五人","六人").apply{setSelection(who.selectedItemPosition)}
@@ -1027,8 +1342,8 @@ class MainActivity:Studio(){
     private fun highlight(ms:Int){
         val index=currentTurn(turnStarts,ms)
         if(index==activeTurn)return
-        cards.getOrNull(activeTurn)?.apply{background=bg(Color.TRANSPARENT);isSelected=false}
-        cards.getOrNull(index)?.apply{background=bg(soft);isSelected=true}
+        cardAt(activeTurn)?.apply{background=bg(Color.TRANSPARENT);isSelected=false}
+        cardAt(index)?.apply{background=bg(soft);isSelected=true}
         activeTurn=index
     }
     private fun chrome(){
@@ -1043,7 +1358,17 @@ class MainActivity:Studio(){
         status.visibility=start.visibility;progress.visibility=if(busy)View.VISIBLE else View.GONE
         status.pad(0,12);who.isEnabled=!busy;route.isEnabled=!busy
         dock.removeAllViews()
-        if(ready)dock.addView(audio)
+        if(ready){
+            if(doc?.optString("route")=="separate"){
+                dock.addView(box().apply{
+                    pad(16,4)
+                    addView(segmented(listOf("双声道","只听左声道","只听右声道"),channelMode){mode->
+                        monitor(mode);chrome()
+                    })
+                })
+            }else if(channelMode!=0)monitor(0)
+            dock.addView(audio)
+        }
         else if(doc!=null)dock.addView(txt(if(preparingAudio)"正在准备回听…" else "原录音不可用，仍可阅读和导出文字。",14,gray).apply{pad(18,12)})
     }
     private fun display(){
@@ -1051,10 +1376,12 @@ class MainActivity:Studio(){
         chrome()
         seek.bind(doc?.optJSONArray("turns"))
         cards.clear();activeTurn=-1;turnStarts=IntArray(0)
+        readerNav.visibility=View.GONE;readerNav.removeAllViews()
         results.removeAllViews()
         val d=doc?:return
         val segments=d.getJSONArray("turns");val alerts=d.getJSONArray("review")
         val overlap=d.getJSONArray("overlap")
+        readerStrip(d)
         if(activeId==null){
             results.addView(button("保存到录音页",true){saveToHome()});results.gap(10)
         }
@@ -1080,27 +1407,28 @@ class MainActivity:Studio(){
         results.addView(row().apply{
             cell(txt(summary,14,gray).apply{pad(6,8)})
             if(alerts.length()>0)addView(button("待核对 "+alerts.length()){
-                val times=(0 until alerts.length()).map{alerts.getJSONArray(it).getInt(0)}
-                menu("选择时间回听",times.map{stamp(it)}){n->
-                    val t=times[n];val idx=currentTurn(turnStarts,t).coerceAtLeast(0)
-                    remember(idx);display();jump(t-400)
-                }
+                showReview(d)
             }.apply{setTextColor(orange)})
         })
         if(segments.length()>0&&uri!=null&&!getSharedPreferences("queue",0).getBoolean("heardHint",false))
             results.addView(txt("点正文回听 · 底部色条表示说话区间",14,accent).apply{pad(6,8)})
+        if(d.optBoolean("quietLaneRecovered"))results.addView(txt("另一侧声音较轻，已单独识别。建议核对该声道的原话。",14,orange))
         if(d.optBoolean("speakerImbalance"))results.addView(txt("一人占识别文字的 95% 以上，请核对简短回应。",14,orange))
         if(overlap.length()>0)results.addView(txt(if(d.getString("route")=="separate")"两人同时讲话，可在更多操作里核对独立声道。" else "同一声道有重叠讲话，可能遗漏部分内容。",14,orange))
         if(segments.length()==0)results.addView(txt("未识别到文字，请检查录音或切换声道模式。",15,orange))
         results.rule()
         turnStarts=IntArray(segments.length()){segments.getJSONObject(it).getInt("start")}
         val colors=intArrayOf(accent,tone(0x086957,0x7BE1C6),orange,tone(0x774899,0xD8ABFA))
-        val more=button("继续显示"){}
-        fun renderPage(){
-            results.removeView(more)
-            val end=minOf(cards.size+50,segments.length())
-            while(cards.size<end){
-                val position=cards.size
+        // Bind just one bounded range, including after restoring a late
+        // reading position or opening the last global-search result.
+        val size=segments.length()
+        focusIndex=focusIndex.coerceIn(0,(size-1).coerceAtLeast(0))
+        windowStart=ReaderGuide.first(size,focusIndex)
+        val end=minOf(windowStart+ReaderGuide.pageSize,size)
+        if(windowStart>0)results.addView(button("上一页 · 第 "+(windowStart-ReaderGuide.pageSize+1)+" 至 "+windowStart+" 段"){
+            remember(windowStart-ReaderGuide.pageSize);display();scroll.scrollTo(0,0)
+        })
+        for(position in windowStart until end){
                 val t=segments.getJSONObject(position)
                 val a=t.getInt("start");val b=t.getInt("end");val id=t.getInt("speaker")
                 val name=Edits.name(d,id)
@@ -1117,24 +1445,22 @@ class MainActivity:Studio(){
                     })
                     addView(txt(text,18).apply{
                         setLineSpacing(dp(6).toFloat(),1f)
-                        val hit=if(readerQuery.isBlank())-1 else text.indexOf(readerQuery,ignoreCase=true)
-                        if(hit>=0)setText(android.text.SpannableString(text).apply{
-                            setSpan(android.text.style.ForegroundColorSpan(accent),hit,hit+readerQuery.length,33)
-                            setSpan(android.text.style.StyleSpan(Typeface.BOLD),hit,hit+readerQuery.length,33)
-                        })
+                        setText(emphasis(text,readerFilter.needle))
                     })
                     tap{if(ready)getSharedPreferences("queue",0).edit().putBoolean("heardHint",true).apply();remember(position);jump(a)}
                 }
+                if(readerFilter.active&&position==pinnedHit)card.background=bg(soft,14)
                 card.tag=position;cards.add(card);results.addView(card)
-                if(position==focusIndex&&(position>0||readerQuery.isNotEmpty()))card.post{
-                    if(page==3&&card.isAttachedToWindow)scroll.scrollTo(0,results.top+card.top)
+                if(position==focusIndex&&(position>0||readerFilter.active))card.post{
+                    if(page==3&&card.isAttachedToWindow&&doc===d)scroll.scrollTo(0,results.top+card.top)
                 }
-            }
-            if(end<segments.length())results.addView(more)
         }
-        more.setOnClickListener{renderPage();activeTurn=-1;if(ready)highlight(seek.progress)}
-        renderPage()
-        while(cards.size<=focusIndex&&cards.size<segments.length())renderPage()
+        if(end<size)results.addView(button("下一页 · 第 "+(end+1)+" 至 "+minOf(size,end+ReaderGuide.pageSize)+" 段"){
+            remember(end);display()
+        })
+        if(size>ReaderGuide.pageSize)results.addView(txt("第 "+(windowStart+1)+"–"+end+" 段 / 共 "+size+" 段",13,gray).apply{
+            gravity=Gravity.CENTER;pad(4,12)
+        })
         if(ready&&seek.progress>0)highlight(seek.progress)
     }
     private fun moreOriginal(){
@@ -1199,6 +1525,7 @@ class MainActivity:Studio(){
     }
     override fun onActivityResult(code:Int,res:Int,data:Intent?){
         super.onActivityResult(code,res,data)
+        if(backupActions.handle(code,res,data))return
         if(code==21){finishExport(if(res==RESULT_OK)data?.data else null);return}
         if(code in 40..43 && (res!=RESULT_OK||data?.data==null)){
             android.app.AlertDialog.Builder(this).setTitle("未接入，原设置保留")
@@ -1228,6 +1555,8 @@ class MainActivity:Studio(){
     private var bulk:TextView?=null
     private val selectedIds=linkedSetOf<String>()
     private var last:WatchState?=null
+    private var lastInterruptionAt=0L
+    private var lastPlanStatus:PlanState?=null
     private val date=java.text.SimpleDateFormat("MM-dd HH:mm",Locale.CHINA)
     private val clock=java.text.SimpleDateFormat("HH:mm:ss",Locale.CHINA)
     private val poll=object:Runnable{
@@ -1244,7 +1573,13 @@ class MainActivity:Studio(){
                 lastSummaries=watch.summaries
                 if(indexChanged&&phrase.isNotBlank())search()
                 if((page==3||page==6)&&indexChanged)headerView()
-                if(page==2||page==5||page==4&&watch.lostPlan>0&&prev?.scanTime==0L||indexChanged||prev?.snapshot!=s.snapshot||prev.errors!=s.errors||prev.message!=s.message)render()
+                val interruptionAt=watch.diary.interruption?.detected?:0L
+                val newInterruption=lastInterruptionAt!=interruptionAt
+                lastInterruptionAt=interruptionAt
+                val planChanged=lastPlanStatus!=watch.plan.state
+                lastPlanStatus=watch.plan.state
+                if(page==2||page==5||page==4&&(newInterruption||planChanged)||
+                    indexChanged||prev?.snapshot!=s.snapshot||prev.errors!=s.errors||prev.message!=s.message)render()
             }
             activeProgress?.text=watch.progress
             root.postDelayed(this,650)
@@ -1288,6 +1623,10 @@ class MainActivity:Studio(){
     }
     override fun onRequestPermissionsResult(code:Int,permissions:Array<out String>,results:IntArray){
         super.onRequestPermissionsResult(code,permissions,results)
+        if(code==74){
+            tip(if(results.firstOrNull()==0)"已授权；点「开始录音」才会使用麦克风" else "未授权麦克风；仍可导入或分享录音")
+            return
+        }
         if(code==73){
             if(results.firstOrNull()==0)watch.contacts(true)
             else tip("未授权，仍可手动添加客户")
@@ -1309,12 +1648,24 @@ class MainActivity:Studio(){
     private fun diagnostics(){
         val pm=getSystemService(android.os.PowerManager::class.java)
         val am=getSystemService(android.app.ActivityManager::class.java)
+        val plan=watch.plan.state
         val lines=listOf(
             "上次扫描   "+since(watch.diary.scanned),
             "最近转写完成   "+since(watch.diary.done),
+            "持续模式锁屏完成   "+since(watch.diary.lockedContinuous),
+            "定期模式锁屏完成   "+since(watch.diary.lockedPeriodic),
             "重开补转   "+since(watch.diary.recovered),
-            "系统计划   "+if(watch.scheduled)"已登记" else "未登记",
-            "最近检测到计划丢失   "+since(watch.lostPlan),
+            "中断任务后台续转   "+since(watch.diary.recoveredBackground),
+            "恢复已有稿件（未重转）   "+since(watch.diary.restoredResult),
+            "上次持续扫描中断   "+(watch.diary.interruption?.let{since(it.detected)+" · "+it.reason}?:"暂无记录"),
+            "系统计划   "+plan.status.label,
+            "系统等待状态   "+watch.plan.pendingLabel(),
+            "最近成功登记   "+since(plan.registeredAt),
+            "最近系统派发定期扫描   "+since(watch.diary.periodicDispatch),
+            "最近确认计划丢失   "+since(plan.lostAt)+(if(plan.lostAt>0)" · "+plan.lossTrigger.label else ""),
+            "最近重新登记   "+since(plan.restoredAt),
+            "同期系统进程记录   "+watch.plan.relatedExit.ifBlank{"未取得可对应的系统记录"}+"（不能据此识别 HyperOS 清理来源）",
+            "上次系统停止本轮定期任务   "+since(watch.plan.stopAt)+" · "+watch.plan.lastStop.ifBlank{"暂无分类"},
             "最近后台扫描成功   "+since(watch.diary.background),
             "其中息屏扫描成功   "+since(watch.diary.locked),
             "最近返回前台补扫   "+since(watch.diary.catchup),
@@ -1323,7 +1674,11 @@ class MainActivity:Studio(){
             "电池优化   "+if(pm.isIgnoringBatteryOptimizations(packageName))"已豁免" else "未豁免",
             "省电模式   "+if(pm.isPowerSaveMode)"已开启" else "未开启",
             "小米还可能单独清理后台。可在应用信息中检查省电策略、自启动和通知。系统没有提供可靠的锁屏清理开关读数。",
-            "扫描成功表示已读完所有开启的目录，不代表已完成转写。息屏记录按屏幕交互状态判断。",
+            "扫描成功表示读完开启的目录，不代表已完成转写。锁屏完成要求发现、引擎开始、识别结束和稿件保存都在同一次后台锁屏期间。前台补转单列。系统强停后须用户正常打开。",
+            "诊断心跳（系统深度空闲不能通过保活绕过）",watch.diary.pulse.ifBlank{"尚无持续扫描心跳"},
+            "最近请求或进行中的查询",watch.diary.scanInFlight.ifBlank{"没有未结束查询"},
+            "扫描请求、开始、结束及来源结果（最近 14 轮）",watch.diary.pipeline.ifBlank{"暂无记录"},
+            "样本阶段证据（最多 12 条）",watch.diary.evidence.ifBlank{"暂无记录"},
             "最近记录（最多 40 条）",watch.diary.events.ifBlank{"暂无记录"})
         android.app.AlertDialog.Builder(this).setTitle("后台诊断").setMessage(lines.joinToString("\n\n"))
             .setPositiveButton("完成",null).setNegativeButton("应用信息"){_,_->openSystem(android.provider.Settings.ACTION_APPLICATION_DETAILS_SETTINGS)}
@@ -1400,13 +1755,13 @@ class MainActivity:Studio(){
             },40+(o?.ordinal?:3))
         }catch(e:Exception){if(!manual)pick(o,true) else tip("请启用系统文件选择器后重试")}
     }
-    private fun openSaved(t:Item){
+    private fun openSaved(t:Item,atMs:Int?=null){
         if(busy){tip("请先等待单条转写结束");return}
         val origin=browse;val ticket=++openingSaved
         watch.read(t.id){result->runOnUiThread{
             if(isDestroyed||isFinishing||busy||origin!==browse||ticket!=openingSaved)return@runOnUiThread
             if(result==null){tip("无法读取保存的转写稿");return@runOnUiThread}
-            readerQuery=phrase
+            val needle=phrase
             val source=watch.audioUri(t)
             if(source!=null)load(source,t.file.name)else{
                 releasePlayer();uri=null;file.text=mask(t.file.name)
@@ -1414,8 +1769,14 @@ class MainActivity:Studio(){
             }
             activeId=t.id;originalView=false;fileName=t.file.name
             val turns=result.getJSONArray("turns")
-            val hit=if(readerQuery.isNotEmpty())(0 until turns.length()).firstOrNull{turns.getJSONObject(it).getString("text").contains(readerQuery,true)} else null
-            focusIndex=hit?:getSharedPreferences("queue",0).getInt("pos"+t.id,0)
+            val hit=if(needle.isNotEmpty()&&atMs==null)(0 until turns.length()).firstOrNull{turns.getJSONObject(it).getString("text").contains(needle,true)} else null
+            readerFilter=if(hit==null)ReaderFilter()else ReaderFilter(needle)
+            val linked=atMs?.let{time->(0 until turns.length()).firstOrNull{
+                val turn=turns.getJSONObject(it)
+                turn.getInt("start")/1000==time/1000
+            }?:(0 until turns.length()).lastOrNull{turns.getJSONObject(it).getInt("start")<=time}}
+            focusIndex=linked?:hit?:getSharedPreferences("queue",0).getInt("pos"+t.id,0)
+            pinnedHit=focusIndex
             who.setSelection(t.origin.people);route.setSelection(0)
             progress.progress=100;doc=result;raw=false
             status.text=if(t.present)"已保存的转写稿 · 可点段落回听" else "已保存的转写稿 · 原录音已变化或不可访问"
@@ -1468,25 +1829,33 @@ class MainActivity:Studio(){
             entry("history","历史补转"){push(1)}
         }
         section("后台扫描")
-        library.addView(txt("上次扫描　"+since(watch.diary.scanned)+"\n最近转写完成　"+since(watch.diary.done)+"\n重开补转　"+since(watch.diary.recovered),14,ink).apply{pad(6,8)})
+        library.addView(txt("上次扫描　"+since(watch.diary.scanned)+"\n最近转写完成　"+since(watch.diary.done)+
+            "\n持续模式锁屏完成　"+since(watch.diary.lockedContinuous)+"\n定期模式锁屏完成　"+since(watch.diary.lockedPeriodic)+
+            "\n重开补转　"+since(watch.diary.recovered),14,ink).apply{pad(6,8)})
         val on=s.snapshot.folders.values.any{it.enabled}
         val running=watch.until>0
         group().apply{
             entry("refresh","持续扫描",if(running)"预计 "+clock.format(java.util.Date(watch.until))+" 结束"
-                else if(on)"锁屏时持续检查新增录音" else "请先开启录音来源",if(running)"停止" else "开启"){
+                else if(on)"通过可见通知尝试锁屏时处理新增录音" else "请先开启录音来源",if(running)"停止" else "开启"){
                 when{
                     running->stopService(Intent(this@MainActivity,Listening::class.java))
                     !on->tip("请先接入并开启录音来源")
-                    else->menu("持续扫描会增加耗电，可随时从通知栏停止",listOf("30 分钟","1 小时")){sessionStart(if(it==0)30 else 60)}
+                    else->menu("持续扫描会增加耗电，可随时从通知栏停止",listOf("5 分钟诊断","30 分钟","1 小时")){sessionStart(listOf(5,30,60)[it])}
                 }
             }
-            entry("gear","后台诊断",(if(watch.scheduled)"定期扫描已登记" else "定期扫描未登记")+
+            val plan=watch.plan.state
+            if(on&&plan.status!=PlanStatus.REGISTERED)
+                entry("refresh","定期扫描未就绪",plan.status.label+"。先保持听叙打开，可继续处理新增录音。","重新登记"){watch.repairPlan()}
+            entry("gear","后台诊断","定期扫描："+plan.status.label+
                 "\n最近后台扫描成功 · "+since(watch.diary.background)){diagnostics()}
         }
-        library.addView(txt("小米 14 实测仅靠定期扫描可能在锁屏约 1 分钟后被停止。需要锁屏转写时请开启持续扫描。点通知可停止，重开应用会补扫。",14,gray).apply{pad(6,8)})
+        library.addView(txt("定期扫描由系统安排，不保证锁屏时运行。需要时可主动开启带通知的持续扫描，也可能被系统停止。若系统强停，正常打开听叙即可补扫并恢复定期登记；不会自动开启持续扫描。",14,gray).apply{pad(6,8)})
+        section("加密备份")
+        group().entry("folder","验证并查看加密备份","仅本机验证。不连接网盘账号，也不写入录音库。","选文件"){backupActions.chooseVerify()}
+        library.addView(txt("打开一篇转写稿，点「更多操作 → 导出加密备份」。可选择本地或系统支持的储存位置。",14,gray).apply{pad(6,8)})
         section("隐私")
         library.addView(txt("录音和文字仅在本机处理。通讯录匹配需单独授权，可随时在客户页关闭。导出后请妥善保管文件。",14,gray).apply{pad(6,4)})
-        library.addView(txt("听叙  0.5.6",13,gray).apply{gravity=Gravity.CENTER;pad(0,22)})
+        library.addView(txt("听叙  0.5.10",13,gray).apply{gravity=Gravity.CENTER;pad(0,22)})
     }
     private fun batch(){
         val ids=selectedIds.toSet()
@@ -1635,11 +2004,22 @@ class MainActivity:Studio(){
         if(page==4||page==6){
             if(page==6)watch.customers[browse.client]?.let{p->
                 group().entry("contacts","客户资料",mask(p.detail),"管理"){manageProfile(p)}
+                group().entry("history","客户时间线","按来源查看录音与合成样例","查看"){showCustomerTimeline(p.id)}
             }
-            if(page==4&&watch.lostPlan>0&&watch.until==0L&&s.snapshot.folders.any{it.value.enabled}&&
-                getSharedPreferences("queue",0).getLong("seenPlan",0)<watch.lostPlan){
-                group().entry("refresh","后台已中断 · 原计划丢失","重开后已尝试恢复。锁屏转写请开启持续扫描。","查看"){
-                    getSharedPreferences("queue",0).edit().putLong("seenPlan",watch.lostPlan).apply();tab(2)
+            val prior=if(page==4&&watch.until==0L)watch.diary.interruption else null
+            val notice=getSharedPreferences("queue",0)
+            if(prior!=null&&notice.getLong("seenContinuousInterruption",0)<prior.detected){
+                group().entry("refresh","上次持续扫描未正常结束","已保存的任务会继续处理。持续扫描不会自动重开。","查看"){
+                    notice.edit().putLong("seenContinuousInterruption",prior.detected).apply()
+                    tab(2);diagnostics()
+                }
+            }else if(page==4&&watch.lostPlan>0&&watch.until==0L&&s.snapshot.folders.any{it.value.enabled}&&
+                notice.getLong("seenPlan",0)<watch.lostPlan){
+                val restored=watch.plan.state.status==PlanStatus.REGISTERED
+                group().entry("refresh",if(restored)"定期计划已恢复登记" else "原定期扫描计划丢失",
+                    if(restored)"开着听叙可补转漏项。登记成功不代表已锁屏运行。" else "系统尚未确认重新登记。保持听叙打开可继续处理新增录音。",
+                    if(restored)"查看" else "处理"){
+                    notice.edit().putLong("seenPlan",watch.lostPlan).apply();tab(2)
                 }
             }
             home(all);return
@@ -1649,9 +2029,15 @@ class MainActivity:Studio(){
         if(page==1)history(s,old)else tasks(s,old)
     }
 
-    override fun onPause(){pause();super.onPause()}
+    override fun onTrimMemory(level:Int){
+        super.onTrimMemory(level)
+        @Suppress("DEPRECATION")
+        if(level>=android.content.ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW)LocalEngine.trim()
+    }
+    override fun onPause(){micStop(false);pause();super.onPause()}
     override fun onDestroy(){
-        cancel=true;worker.shutdownNow()
+        micStop(false);cancel=true;worker.shutdownNow()
+        backupActions.destroy()
         sharePrompt?.dismiss();root.removeCallbacks(updateTime);releasePlayer();super.onDestroy()
     }
 }

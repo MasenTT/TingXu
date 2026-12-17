@@ -23,24 +23,27 @@ internal class SharedRecordings(
     private val root:File,
     private val maxBytes:Long=512L*1024*1024,
     private val reserveBytes:Long=64L*1024*1024,
-    private val space:()->Long={ root.usableSpace }
+    private val space:()->Long={ root.usableSpace },
+    private val prefix:String=PREFIX
 ){
     companion object {
         private const val PREFIX="tingxu-shared:"
+        const val MIC_PREFIX="tingxu-mic:"
         private const val MAGIC=0x54585331
         private val hashPattern=Regex("[0-9a-f]{64}")
         private val scratch=Regex("[.](incoming|discard)-[0-9a-zA-Z-]+")
         internal fun digest(uri:String):String? =
-            uri.takeIf{it.startsWith(PREFIX)}?.removePrefix(PREFIX)?.takeIf{hashPattern.matches(it)}
+            uri.takeIf{it.startsWith(PREFIX)||it.startsWith(MIC_PREFIX)}?.substringAfter(':')?.takeIf{hashPattern.matches(it)}
         internal fun id(uri:String):String =
-            UUID.nameUUIDFromBytes(requireNotNull(digest(uri)).toByteArray(Charsets.UTF_8)).toString()
+            UUID.nameUUIDFromBytes((if(uri.startsWith(MIC_PREFIX))MIC_PREFIX else "")
+                .plus(requireNotNull(digest(uri))).toByteArray(Charsets.UTF_8)).toString()
     }
     init {
         if(!root.isDirectory&&!root.mkdirs())throw ShareProblem("无法创建本机录音目录")
         root.listFiles()?.filter{scratch.matches(it.name)}?.forEach{it.deleteRecursively()}
     }
-    fun local(uri:String):File?=digest(uri)?.let{File(File(root,it),"audio")}
-    fun committed(uri:String):AudioFile?=digest(uri)?.let{receipt(File(root,it))}
+    fun local(uri:String):File?=uri.takeIf{it.startsWith(prefix)}?.let(::digest)?.let{File(File(root,it),"audio")}
+    fun committed(uri:String):AudioFile?=uri.takeIf{it.startsWith(prefix)}?.let(::digest)?.let{receipt(File(root,it))}
     fun inventory():List<AudioFile> =
         root.listFiles().orEmpty().mapNotNull{if(hashPattern.matches(it.name))receipt(it)else null}
 
@@ -52,7 +55,7 @@ internal class SharedRecordings(
             val bytes=d.readLong()
             val whenMs=d.readLong()
             check(d.read()==-1&&audio.isFile&&bytes>0&&bytes<=maxBytes&&audio.length()==bytes)
-            AudioFile(PREFIX+dir.name,name,bytes,whenMs)
+            AudioFile(prefix+dir.name,name,bytes,whenMs)
         }
     }.getOrNull()
 
@@ -101,7 +104,7 @@ internal class SharedRecordings(
             }
             notCanceled()
             Files.move(stage.toPath(),target.toPath(),ATOMIC_MOVE)
-            return AudioFile(PREFIX+hash,safeName,seen,now)
+            return AudioFile(prefix+hash,safeName,seen,now)
         }finally {stage.deleteRecursively()}
     }
 

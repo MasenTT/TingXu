@@ -1,7 +1,11 @@
 package cn.tingxu.lab
 
 import android.content.Context
+import android.content.BroadcastReceiver
+import android.content.IntentFilter
 import android.content.Intent
+import android.database.ContentObserver
+import android.os.CancellationSignal
 import android.net.Uri
 import android.media.MediaExtractor
 import android.media.MediaFormat
@@ -15,6 +19,25 @@ import java.util.concurrent.TimeUnit
 import java.util.concurrent.CancellationException
 
 object LocalEngine {
+    // The ASR weights are big. Only keep them across a short burst of jobs
+    // on non-low-RAM devices; the recognizer slot never contains a stream.
+    private val retire=java.util.concurrent.ScheduledThreadPoolExecutor(1){r->
+        Thread(r,"TingXu-model-retire").apply{isDaemon=true}
+    }.apply{removeOnCancelPolicy=true}
+    private var idle:java.util.concurrent.ScheduledFuture<*>?=null
+    @Volatile private var loaded=false
+    private fun dispose(){if(loaded)Native{_,_->false}.releaseIdleModel()}
+    fun trim(){if(loaded)retire.execute{dispose()}}
+    private fun retireModel(ctx:Context){
+        val keep=runCatching{
+            val manager=ctx.getSystemService(android.app.ActivityManager::class.java)
+            val m=android.app.ActivityManager.MemoryInfo()
+            manager.getMemoryInfo(m)
+            !manager.isLowRamDevice && !m.lowMemory && m.availMem>m.threshold+420L*1024*1024
+        }.getOrDefault(false)
+        if(keep)idle=retire.schedule({dispose()},8,TimeUnit.SECONDS)
+        else dispose()
+    }
     // A manual import and a queued task must never load competing native models.
     @Synchronized fun run(ctx:Context,source:Uri,people:Int,mode:Int,clip:IntRange?=null,
                           report:(Int,String)->Boolean):JSONObject {
@@ -36,7 +59,14 @@ object LocalEngine {
                 }
                 checkProgress(0,"准备本机模型")
             }
-            val native=Native(report)
+            // Optional, user-initiated local correction only. Decode the source
+            // once; do not multiply the work of normal or background jobs.
+            val variants=if(clip!=null&&clip.last-clip.first<30_000)listOf(14_080,17_600) else emptyList()
+            var pass=0
+            val native=Native{p,label->
+                if(variants.isEmpty())report(p,label)
+                else report((100*pass+p)/(1+variants.size),"第 "+(pass+1)+" 遍 · "+label)
+            }
             val pcm=File(dir,"audio.pcm")
             checkProgress(0,"读取录音并转换为 16 kHz")
             val ch=Decode.unpack(ctx,source,File(dir,"decode.src"),pcm,native)
@@ -54,7 +84,35 @@ object LocalEngine {
                 }
                 cut
             }
-            val result=JSONObject(String(native.analyze(models.path,audio.path,ch,people,actualMode),Charsets.UTF_8))
+            loaded=true
+            idle?.cancel(false)
+            val result=try {
+                fun decode(f:File)=JSONObject(String(native.analyze(models.path,f.path,ch,people,actualMode),Charsets.UTF_8))
+                val best=decode(audio)
+                if(variants.isNotEmpty()){
+                    val more=org.json.JSONArray()
+                    for(rate in variants){
+                        pass++
+                        checkProgress(100*pass/(1+variants.size),"复核语速变化")
+                        val sample=File(dir,"review-$rate.pcm")
+                        try{
+                            native.convert(audio.path,sample.path,rate,ch)
+                            // Variant timings are never adopted: only a user-confirmed
+                            // string can replace this turn, preserving its time range.
+                            more.put(decode(sample).put("inputRate",rate))
+                        }catch(e:CancellationException){throw e}
+                        catch(e:java.io.IOException){
+                            // Keep the original proposal on a temporary-space failure.
+                            checkProgress(100*pass/(1+variants.size),"保留已完成的候选")
+                            break
+                        }finally{sample.delete()}
+                    }
+                    best.put("localProposals",more)
+                }
+                best
+            }finally{
+                retireModel(ctx)
+            }
             return result.put("elapsedMs",(System.nanoTime()-begin)/1000000)
         }finally{dir.deleteRecursively()}
     }
@@ -83,18 +141,20 @@ object Trees {
         Col.COLUMN_LAST_MODIFIED,Col.COLUMN_MIME_TYPE,Col.COLUMN_FLAGS)
     // The recorder root also contains the call_rec and app_rec subdirectories.
     // Only list direct children, so authorizing one source does not enable another.
-    fun list(ctx:Context,tree:Uri):FolderScan{
+    fun children(tree:Uri)=Docs.buildChildDocumentsUriUsingTree(tree,id(tree))
+    fun list(ctx:Context,tree:Uri,cancel:CancellationSignal?=null):FolderScan{
         if(tree.pathSegments.size==4){
-            ctx.contentResolver.query(tree,arrayOf(Col.COLUMN_MIME_TYPE),null,null,null).use{c->
+            ctx.contentResolver.query(tree,arrayOf(Col.COLUMN_MIME_TYPE),null,null,null,cancel).use{c->
                 require(c!=null&&c.moveToFirst()&&c.getString(0)==Col.MIME_TYPE_DIR){"子目录不存在，请先生成一段录音再接入"}
             }
         }
-        val children=Docs.buildChildDocumentsUriUsingTree(tree,id(tree))
-        return requireNotNull(ctx.contentResolver.query(children,fields,null,null,null)){"目录暂不可用"}.use{c->
+        val children=children(tree)
+        return requireNotNull(ctx.contentResolver.query(children,fields,null,null,null,cancel)){"目录暂不可用"}.use{c->
             val files=ArrayList<AudioFile>()
             var otherFiles=0
             var subfolders=0
             while(c.moveToNext()){
+                cancel?.throwIfCanceled()
                 val mime=c.getString(4).orEmpty()
                 val name=c.getString(1)?:continue
                 if(name.startsWith("."))continue
@@ -127,15 +187,34 @@ class Watch private constructor(private val ctx:Context) {
     private val serial=Executors.newSingleThreadScheduledExecutor()
     private val documents=SavedDocumentLane(serial,Executors.newSingleThreadExecutor())
     private val scanLane=DirectoryReadLane(Executors.newSingleThreadExecutor(),serial)
+    private val providerReads=BoundedProviderReads<Origin>(Executors.newFixedThreadPool(Origin.values().size))
+    private var directoryObserver:ContentObserver?=null
+    private var hintTimer:java.util.concurrent.ScheduledFuture<*>?=null
+    private var pendingHint:ScanKick?=null
+    private var sessionTag:String?=null
+    private var cycleCount=0L
+    private var pulsePrevious:ExecutionClock?=null
+    private var pulseRecorded=0L
     private var folderGeneration=0L
     private var returnScanPending=false
+    private var reopenScanPending=false
+    private val executionRevision=java.util.concurrent.atomic.AtomicLong(0)
     private val refreshReplies=mutableListOf<(Boolean,String)->Unit>()
     private val asr=Executors.newSingleThreadExecutor()
     private val importer=Executors.newSingleThreadExecutor()
     private val shares by lazy {SharedRecordings(File(ctx.noBackupFilesDir,"shared-recordings-v1"))}
+    private val microphone by lazy {SharedRecordings(File(ctx.noBackupFilesDir,"mic-recordings-v1"),prefix=SharedRecordings.MIC_PREFIX)}
+    private fun audioStore(uri:String)=if(uri.startsWith(SharedRecordings.MIC_PREFIX))microphone else shares
     private val catalog by lazy {Catalog(File(ctx.noBackupFilesDir,"transcripts"))}
     private val errors=mutableMapOf<Origin,String>()
     private var lastScan=0L
+    private var scanStartedElapsed:Long?=null
+    private var awaitingStability=false
+    private val discovered=LinkedHashMap<String,TimedPoint>()
+    private fun rememberDiscovery(id:String,time:TimedPoint){
+        discovered[id]=time
+        if(discovered.size>256)discovered.remove(discovered.keys.first())
+    }
     @Volatile var state=WatchState(Snapshot(emptyMap(),emptyList()),emptyMap(),"",0L)
         private set
     @Volatile var progress=""
@@ -149,9 +228,9 @@ class Watch private constructor(private val ctx:Context) {
         private set
     @Volatile var chargeOnly=prefs.getBoolean("chargeOnly",false)
         private set
-    @Volatile var scheduled=false
-        private set
-    private var backgroundToken:Any?=null
+    internal val plan=ScanPlanRuntime.get(ctx)
+    val lostPlan get()=plan.state.lostAt
+    @Volatile private var backgroundToken:Any?=null
     private var completion:(()->Unit)?=null
     private var expires=0L
     @Volatile private var interrupted:String?=null
@@ -162,39 +241,127 @@ class Watch private constructor(private val ctx:Context) {
         private set
     @Volatile var until=0L
         private set
-    private var session:Any?=null
-    private fun active()=foreground!=null||backgroundToken!=null||session!=null
-    fun listen(owner:Any,end:Long)=submit{
-        session=owner;until=end;diary.session(true);diary.log("持续扫描已开启")
-        scan()
+    @Volatile private var session:Any?=null
+    private val screenObserver=object:BroadcastReceiver(){
+        override fun onReceive(context:Context,intent:Intent){
+            executionRevision.incrementAndGet()
+            if(session!=null)submit{requestHint(ScanKick.SCREEN)}
+        }
+    }
+    // Passive, process-local observation only. It never starts the app.
+    private val screenObserved=runCatching{
+        val filter=IntentFilter().apply{
+            addAction(Intent.ACTION_SCREEN_ON);addAction(Intent.ACTION_SCREEN_OFF);addAction(Intent.ACTION_USER_PRESENT)
+        }
+        if(android.os.Build.VERSION.SDK_INT>=33)ctx.registerReceiver(screenObserver,filter,Context.RECEIVER_NOT_EXPORTED)
+        else @Suppress("DEPRECATION") ctx.registerReceiver(screenObserver,filter)
+        true
+    }.getOrDefault(false)
+    private fun userFront(dark:Boolean=screenOff())=foreground!=null&&!dark
+    private fun active()=session!=null||backgroundToken!=null||userFront()
+    private fun clearObservers(){
+        directoryObserver?.let{runCatching{ctx.contentResolver.unregisterContentObserver(it)}}
+        directoryObserver=null
+    }
+    private fun bindObservers(){
+        clearObservers()
+        if(session==null)return
+        val observer=object:ContentObserver(null){
+            override fun onChange(selfChange:Boolean){submit{
+                if(directoryObserver===this&&session!=null)requestHint(ScanKick.PROVIDER)
+            }}
+        }
+        directoryObserver=observer
+        var count=0
+        for(f in catalog.snapshot().folders.values.filter{it.enabled}){
+            if(runCatching{
+                val tree=Uri.parse(f.tree)
+                check(canRead(tree))
+                // The selected folder's children only, not the storage root.
+                ctx.contentResolver.registerContentObserver(Trees.children(tree),false,observer)
+            }.isSuccess)count++
+        }
+        android.util.Log.i("TXPipeline","会话="+sessionTag+" 注册目录变更通知 "+count+"；不支持通知时继续低频检查")
+    }
+    private fun requestHint(kick:ScanKick){
+        if(session==null)return
+        if(pendingHint==null||kick==ScanKick.SCREEN)pendingHint=kick
+        if(hintTimer!=null||scanLane.running)return
+        val delay=notificationScanDelay(android.os.SystemClock.elapsedRealtime(),scanStartedElapsed)
+        hintTimer=serial.schedule({
+            hintTimer=null
+            val next=pendingHint
+            if(session!=null&&next!=null&&!scanLane.running){
+                pendingHint=null
+                safely{scan(kick=next)}
+            }
+        },delay,TimeUnit.MILLISECONDS)
+    }
+    private fun pulse(){
+        if(session==null)return
+        val now=ExecutionClock(android.os.SystemClock.elapsedRealtime(),android.os.SystemClock.uptimeMillis())
+        val prior=pulsePrevious
+        pulsePrevious=now
+        val gap=prior?.let{cpuSleepGap(it,now)}?:0
+        if(gap>=3000||pulseRecorded==0L||now.elapsed-pulseRecorded>=30000){
+            pulseRecorded=now.elapsed
+            val idle=ctx.getSystemService(android.os.PowerManager::class.java).isDeviceIdleMode
+            val lag=prior?.let{now.elapsed-it.elapsed}?:0
+            diary.notePulse("会话="+sessionTag+" 心跳@"+System.currentTimeMillis()+" "+executionPoint().trace+
+                " · 系统深度空闲="+idle+" · 距上次 "+lag+"ms · CPU挂起估计 "+gap+"ms · 查询执行中="+scanLane.running)
+        }
+    }
+    fun listen(owner:Any,end:Long,tag:String)=submit{
+        session=owner;sessionTag=tag;until=end;executionRevision.incrementAndGet()
+        pulsePrevious=null;pulseRecorded=0L
+        bindObservers();pulse()
+        diary.log("持续扫描已开启")
+        scan(kick=ScanKick.SESSION)
     }
     fun failedSession()=submit{
         diary.log("持续扫描启动失败");publish("无法启动，请检查通知与后台限制")
     }
     fun unlisten(owner:Any,reason:String)=submit{
         if(session===owner){
-            session=null;until=0L;diary.session(false);diary.log(reason)
+            session=null;sessionTag=null;until=0L;executionRevision.incrementAndGet()
+            clearObservers();hintTimer?.cancel(false);hintTimer=null;pendingHint=null
+            diary.log(reason)
             if(!active())interrupted=current
             publish(reason)
         }
     }
-    private fun mode()=when{
-        foreground!=null->"前台"
-        session!=null->"持续"
-        else->"定期"
+    private fun executionMode(dark:Boolean=screenOff())=when{
+        userFront(dark)->ExecutionMode.FRONT
+        session!=null->ExecutionMode.CONTINUOUS
+        backgroundToken!=null->ExecutionMode.PERIODIC
+        else->ExecutionMode.INACTIVE
+    }
+    private fun mode()=executionMode().title
+    private fun executionPoint():ExecutionPoint{
+        val revision=executionRevision.get()
+        val dark=screenOff()
+        val m=executionMode(dark)
+        val locked=ctx.getSystemService(android.app.KeyguardManager::class.java).isKeyguardLocked
+        return ExecutionPoint(m,dark,locked,revision,screenObserved&&revision==executionRevision.get())
     }
     private fun screenOff()=!ctx.getSystemService(android.os.PowerManager::class.java).isInteractive
     private fun trace()=mode()+if(screenOff())"息屏" else "亮屏"
-    private fun refreshPlan(){
-        val on=catalog.snapshot().folders.values.any{it.enabled}
-        val had=ctx.getSystemService(android.app.job.JobScheduler::class.java).getPendingJob(4319)!=null
-        schedule()
-        if(on&&!had){
-            lostPlan=System.currentTimeMillis()
-            prefs.edit().putLong("lostPlan",lostPlan).apply()
-            diary.log("进入前台时未找到原扫描计划，已尝试恢复")
+    private fun refreshPlan(trigger:PlanTrigger):Boolean{
+        val before=plan.state
+        val enabled=catalog.snapshot().folders.values.any{it.enabled}
+        val after=plan.reconcile(trigger,enabled)
+        return enabled&&(after.outage||after.lostAt!=before.lostAt||after.restoredAt!=before.restoredAt)
+    }
+    fun repairPlan()=submit{
+        val recovering=refreshPlan(PlanTrigger.MANUAL)
+        val message=when(plan.state.status){
+            PlanStatus.REGISTERED->if(recovering)"计划已重新登记，将在前台补扫。锁屏执行仍由系统安排。" else "定期计划已登记"
+            PlanStatus.OFF->"请先接入并开启录音来源"
+            PlanStatus.MISSING,PlanStatus.NOT_REGISTERED->"系统尚未登记。保持听叙打开可以处理新增录音。"
+            PlanStatus.UNKNOWN->"读取系统计划失败。仍可在前台扫描，本机录音不受影响。"
         }
-        if(on&&!had)diary.log(if(scheduled)"扫描计划已重新登记" else "扫描计划登记失败")
+        publish(message)
+        if(userFront())scan(returned=true,reopened=recovering,kick=ScanKick.MANUAL)
     }
     private fun charging()=ctx.getSystemService(android.os.BatteryManager::class.java).isCharging
     fun historyWait()=historyWaitReason(paused,chargeOnly,charging())
@@ -213,22 +380,28 @@ class Watch private constructor(private val ctx:Context) {
         if(currentManual)cancelId=current
         publish("已取消补转，保留原录音")
     }
-    private fun schedule(){
-        scheduled=runCatching{ScanJob.schedule(ctx,catalog.snapshot().folders.values.any{it.enabled})}.getOrDefault(false)
-    }
+    private fun schedule(){refreshPlan(PlanTrigger.CONFIG);if(session!=null)bindObservers()}
     fun background(token:Any,done:()->Unit)=submit{
-        backgroundToken=token;completion=done;diary.log("系统已派发定期扫描")
+        val before=executionMode()
+        backgroundToken=token;completion=done
+        if(before!=executionMode())executionRevision.incrementAndGet()
+        diary.mark("periodicDispatch",System.currentTimeMillis());diary.log("系统已派发定期扫描")
         expires=android.os.SystemClock.elapsedRealtime()+8*60000
-        try{scan()}catch(e:Exception){finishBackground();throw e}
+        try{scan(kick=ScanKick.PERIODIC)}catch(e:Exception){finishBackground();throw e}
     }
     private fun finishBackground(){
         val callback=completion
-        completion=null;backgroundToken=null;callback?.invoke()
+        val before=executionMode()
+        completion=null;backgroundToken=null
+        if(before!=executionMode())executionRevision.incrementAndGet()
+        callback?.invoke()
     }
     fun stopBackground(token:Any)=submit{
         if(token===backgroundToken){
-            if(foreground==null&&session==null)interrupted=current
+            if(!userFront()&&session==null)interrupted=current
+            val before=executionMode()
             completion=null;backgroundToken=null
+            if(before!=executionMode())executionRevision.incrementAndGet()
         }
     }
     private fun publish(message:String=""){
@@ -247,29 +420,47 @@ class Watch private constructor(private val ctx:Context) {
     private fun submit(action:()->Unit){serial.execute{safely(action)}}
     init {
         submit{diary.recover()}
-        serial.scheduleWithFixedDelay({if(active())safely{kickShared();scan()}},6,6,TimeUnit.SECONDS)
+        serial.scheduleWithFixedDelay({if(active())safely{
+            expireBackground()
+            if(!active())return@safely
+            kickShared();pulse()
+            val elapsed=android.os.SystemClock.elapsedRealtime()
+            val previous=scanStartedElapsed
+            if(!scanLane.running&&(previous==null||elapsed-previous>=automaticScanSpacing(executionMode(),screenOff(),awaitingStability)))scan(kick=ScanKick.TIMER)
+        }},6,6,TimeUnit.SECONDS)
     }
     private var firstOpen=true
-    private val recovery by lazy{prefs.getStringSet("returnJobs",emptySet()).orEmpty().toMutableSet()}
-    private fun saveRecovery(){prefs.edit().putStringSet("returnJobs",recovery.toSet()).apply()}
-    private fun audit(t:Item,event:String){
-        val token=Regex("""^tx051-([ab]-[0-9]{10,13})[.]wav$""").matchEntire(t.file.name)?.groupValues?.get(1)?:t.id.take(8)
-        val locked=ctx.getSystemService(android.app.KeyguardManager::class.java).isKeyguardLocked
-        diary.log("样本=$token $event "+trace()+" 锁屏=$locked")
+    private fun audit(t:Item,event:String,point:ExecutionPoint=executionPoint()){
+        val token=evidenceToken(t.file.name,t.id)
+        diary.log("样本=$token $event "+point.trace)
     }
-    fun attach(owner:Any){foreground=owner;submit{
-        diary.log((if(firstOpen)"进程首次打开" else "返回前台")+" "+trace())
-        if(firstOpen){
-            // Recover atomically committed copies from shares whose original grant is gone.
-            catalog.acceptShared(shares.inventory(),reconcile=true)
-            firstOpen=false
-            publish()
+    fun attach(owner:Any){
+        foreground=owner;executionRevision.incrementAndGet()
+        submit{
+            val reopened=firstOpen
+            diary.log((if(reopened)"进程首次打开" else "返回前台")+" "+trace())
+            if(reopened){
+                // The persisted result and task ID are distinct from proof of
+                // completion while locked. Reconcile once; do not transcribe again.
+                catalog.acceptShared(shares.inventory()+microphone.inventory(),reconcile=true)
+                if(catalog.restoredResults>0){
+                    diary.mark("restoredResult",System.currentTimeMillis())
+                    diary.log("恢复已保存稿件 "+catalog.restoredResults+" 条 · 未重新转写")
+                }
+                firstOpen=false
+                publish()
+            }
+            kickShared()
+            val recovering=refreshPlan(PlanTrigger.FOREGROUND)
+            scan(returned=true,reopened=reopened||recovering,kick=ScanKick.RETURN);loadDirectory();publish()
         }
-        kickShared();refreshPlan();scan(true);loadDirectory();publish()}}
-    fun detach(owner:Any){if(foreground===owner)foreground=null}
+    }
+    fun detach(owner:Any){
+        if(foreground===owner){foreground=null;executionRevision.incrementAndGet()}
+    }
     fun refresh(reply:(Boolean,String)->Unit)=submit{
         refreshReplies.add(reply)
-        try{scan()}catch(e:Exception){
+        try{scan(kick=ScanKick.MANUAL)}catch(e:Exception){
             reportRefresh(false,"扫描未完成。请检查录音目录权限或稍后重试。");throw e
         }
     }
@@ -310,7 +501,8 @@ class Watch private constructor(private val ctx:Context) {
         val old=catalog.snapshot().folders[o]
         require(catalog.snapshot().folders.none{it.key!=o&&Trees.same(Uri.parse(it.value.tree),tree)}){"同一目录不能绑定两个来源"}
         require(catalog.snapshot().items.none{it.origin==o&&it.stage==Stage.RUNNING}){"请先等待该来源完成转写"}
-        val result=Trees.list(ctx,tree)
+        val signal=CancellationSignal()
+        val result=providerReads.read(o,70_000L,onTimeout={signal.cancel()}){Trees.list(ctx,tree,signal)}
         // Reject an in-flight scan of the old grant or baseline, even if the
         // user disables and re-enables the exact same folder before it finishes.
         folderGeneration++
@@ -357,7 +549,7 @@ class Watch private constructor(private val ctx:Context) {
     }
     fun audioUri(item:Item):Uri? {
         if(!item.present)return null
-        return if(item.shared)shares.local(item.file.uri)?.let{Uri.fromFile(it)} else Uri.parse(item.file.uri)
+        return if(item.shared)audioStore(item.file.uri).local(item.file.uri)?.let{Uri.fromFile(it)} else Uri.parse(item.file.uri)
     }
     // A confirmed send imports exactly this URI, not its parent or any other recording.
     fun receiveShare(uri:Uri,copied:()->Unit,reply:(Boolean,String)->Unit){
@@ -420,8 +612,36 @@ class Watch private constructor(private val ctx:Context) {
             }
         }
     }
+    internal fun receiveMic(file:File,reply:(Boolean,String)->Unit){
+        importer.execute{
+            val saved=try{
+                microphone.receive("现场录音 "+java.text.SimpleDateFormat("MM-dd HH-mm-ss",java.util.Locale.CHINA).format(java.util.Date())+".m4a",
+                    file.length(),System.currentTimeMillis(),{file.inputStream()},{valid->
+                        val reader=android.media.MediaExtractor()
+                        try{
+                            reader.setDataSource(valid.path)
+                            check((0 until reader.trackCount).any{
+                                reader.getTrackFormat(it).getString(android.media.MediaFormat.KEY_MIME)?.startsWith("audio/")==true
+                            })
+                        }finally{reader.release()}
+                    })
+            }catch(_:Exception){
+                reply(false,"录音未保存，请检查存储空间后重新录制")
+                return@execute
+            }finally{file.delete()}
+            submit{
+                try{catalog.acceptShared(listOf(saved));publish()}
+                catch(_:Exception){
+                    reply(false,"录音已保存在本机，重新打开听叙即可恢复任务")
+                    return@submit
+                }
+                reply(true,"录音已保存，已加入本机转写")
+                kickShared();publish()
+            }
+        }
+    }
     private fun kickShared(){
-        if(foreground!=null&&current==null)catalog.claim(emptySet(),allowShared=true)?.let{start(it)}
+        if(userFront()&&current==null)catalog.claim(emptySet(),allowShared=true)?.let{start(it)}
     }
     fun cancel(id:String)=submit{
         if(current==id)cancelId=id else catalog.finish(id,null,cancel=true)
@@ -434,8 +654,7 @@ class Watch private constructor(private val ctx:Context) {
         private set
     @Volatile var directory:List<PhoneEntry> = emptyList()
         private set
-    @Volatile var lostPlan=prefs.getLong("lostPlan",0)
-        private set
+
     val contactsOn get()=prefs.getBoolean("matchContacts",false)&&Directory.granted(ctx)
     private fun loadDirectory(){
         if(!Directory.granted(ctx))prefs.edit().putBoolean("matchContacts",false).apply()
@@ -457,7 +676,34 @@ class Watch private constructor(private val ctx:Context) {
         require(catalog.snapshot().items.any{it.id==id&&it.stage==Stage.DONE}){"稿件已变化"}
         index.bind(id,customer);archiveChanged()
     }
-    fun forgetProfile(uid:String)=submit{index.forgetCustomer(uid);archiveChanged()}
+    private val customerTimeline by lazy { CustomerTimeline(File(ctx.noBackupFilesDir,"customer-timelines")) }
+    fun forgetProfile(uid:String)=submit{
+        customerTimeline.remove(uid)
+        index.forgetCustomer(uid);archiveChanged()
+    }
+    internal fun readTimeline(uid:String,reply:(TimelineView?)->Unit)=submit{
+        reply(runCatching{require(customers.containsKey(uid));customerTimeline.read(uid)}.getOrNull())
+    }
+    internal fun importTimelineExample(uid:String,reply:(Int?)->Unit)=submit{
+        reply(runCatching{require(customers.containsKey(uid));customerTimeline.importExamples(uid)}.getOrNull())
+    }
+    internal fun saveTimelineFollowUp(uid:String,key:TimelineKey,note:TimelineFollowUp?,reply:(Boolean)->Unit)=submit{
+        reply(runCatching{
+            require(customers.containsKey(uid))
+            if(key.source==TimelineOrigin.RECORDING){
+                require(summaries[key.sourceId]?.uid==uid&&state.snapshot.items.any{it.id==key.sourceId&&it.stage==Stage.DONE})
+            }
+            customerTimeline.followUp(uid,key,note)
+        }.isSuccess)
+    }
+    internal fun appendFollowUp(uid:String,key:TimelineKey,before:TimelineFollowUp?,note:String,reply:(Boolean)->Unit)=submit{
+        reply(runCatching{
+            require(key.source==TimelineOrigin.RECORDING&&customers.containsKey(uid))
+            require(summaries[key.sourceId]?.uid==uid&&state.snapshot.items.any{it.id==key.sourceId&&it.stage==Stage.DONE})
+            require(customerTimeline.read(uid).followUps[key]==before){"已有备注刚刚更新"}
+            customerTimeline.followUp(uid,key,TimelineFollowUp(note,false))
+        }.isSuccess)
+    }
     fun info(id:String,callback:(Long,Long)->Unit)=submit{
         callback(index.firstSeen(id),catalog.result(id).lastModified())
     }
@@ -491,7 +737,7 @@ class Watch private constructor(private val ctx:Context) {
     fun remove(id:String)=changeDocument(id){
         val t=catalog.snapshot().items.firstOrNull{it.id==id}?:return@changeDocument
         require(t.stage==Stage.DONE||t.shared&&t.stage in listOf(Stage.FAILED,Stage.SKIPPED)){"录音状态已改变"}
-        if(t.shared)shares.discard(t.file.uri)
+        if(t.shared)audioStore(t.file.uri).discard(t.file.uri)
         catalog.remove(id);index.remove(id);summaries=index.summaries()
         prefs.edit().remove("pos$id").apply()
         publish(if(t.shared)"已删除听叙中的导入副本，来源录音不变" else "已删除本机稿件，原录音保留")
@@ -506,7 +752,8 @@ class Watch private constructor(private val ctx:Context) {
     fun read(id:String,original:Boolean=false,callback:(JSONObject?)->Unit)=documents.read(id){
         callback(runCatching{JSONObject(catalog.readPublished(state.snapshot,id,original))}.getOrNull())
     }
-    private data class ScanReading(val folder:Folder,val result:FolderScan?,val issue:String?=null,val capturedAt:Long=0)
+    private data class ScanReading(val folder:Folder,val result:FolderScan?,
+        val issue:String?=null,val capturedAt:Long=0,val state:ProviderResult=ProviderResult.OK,val millis:Long=0)
     private fun canRead(tree:Uri):Boolean=runCatching{
         val grant=Trees.root(tree)
         ctx.contentResolver.persistedUriPermissions.any{it.isReadPermission&&it.uri==grant}
@@ -514,13 +761,14 @@ class Watch private constructor(private val ctx:Context) {
 
     private fun expireBackground(){
         if(backgroundToken!=null&&android.os.SystemClock.elapsedRealtime()>=expires){
-            if(foreground==null&&session==null)interrupted=current
+            if(!userFront()&&session==null)interrupted=current
             finishBackground()
         }
     }
 
-    private fun scan(returned:Boolean=false){
+    private fun scan(returned:Boolean=false,reopened:Boolean=false,kick:ScanKick=ScanKick.OTHER){
         if(returned)returnScanPending=true
+        if(reopened)reopenScanPending=true
         expireBackground()
         if(!active()){
             reportRefresh(false,"请回到应用后再扫描。")
@@ -530,7 +778,7 @@ class Watch private constructor(private val ctx:Context) {
         val generation=folderGeneration
         val folders=catalog.snapshot().folders.filterValues{it.enabled}
         if(folders.isEmpty()){
-            returnScanPending=false
+            returnScanPending=false;reopenScanPending=false
             if(!indexed)syncIndex()
             if(backgroundToken!=null)finishBackground()
             publish()
@@ -538,48 +786,83 @@ class Watch private constructor(private val ctx:Context) {
             return
         }
         val returnedNow=returnScanPending
-        returnScanPending=false
-        val behind=foreground==null
+        val reopenedNow=reopenScanPending
+        returnScanPending=false;reopenScanPending=false
+        val behind=!userFront()
         val label=trace()
         val dark=screenOff()
+        val scanBegan=executionPoint()
+        val requested=System.currentTimeMillis()
+        scanStartedElapsed=android.os.SystemClock.elapsedRealtime()
+        val measure=session!=null||backgroundToken!=null||kick==ScanKick.MANUAL
+        val cycle=if(measure)"扫描="+(sessionTag?:"regular")+"-"+(++cycleCount) else ""
+        val started=java.util.concurrent.atomic.AtomicLong()
+        if(measure)diary.scanStarted("$cycle 请求@$requested "+kick.label+" "+scanBegan.trace)
         scanLane.start(read={
-            folders.mapValues{(_,f)->
+            started.set(System.currentTimeMillis())
+            if(measure)diary.scanStarted("$cycle 请求@$requested 开始@"+started.get()+" "+kick.label+" "+scanBegan.trace)
+            folders.mapValues{(origin,f)->
+                val entered=android.os.SystemClock.elapsedRealtime()
                 val tree=Uri.parse(f.tree)
-                if(!canRead(tree))ScanReading(f,null,"授权已失效，请重新选择文件夹")
-                else try{ScanReading(f,Trees.list(ctx,tree),capturedAt=System.currentTimeMillis())}
-                catch(e:Exception){
-                    ScanReading(f,null,when(e){
-                        is SecurityException->"读取权限失效，请重新授权"
-                        is java.io.FileNotFoundException->"找不到目录，请重新选择"
-                        else->"目录暂不可读，请检查位置或重新授权"
-                    })
+                val signal=CancellationSignal()
+                val measured=try{
+                    providerReads.read(origin,70_000L,onTimeout={signal.cancel()}){
+                        if(!canRead(tree))ScanReading(f,null,"授权已失效，请重新选择文件夹",state=ProviderResult.GRANT)
+                        else ScanReading(f,Trees.list(ctx,tree,signal),capturedAt=System.currentTimeMillis())
+                    }
+                }catch(e:Exception){
+                    val (state,message)=when(e){
+                        is ProviderReadDeadline->ProviderResult.DEADLINE to "读取目录超时。可以继续处理其他来源，稍后再试"
+                        is ProviderReadInFlight->ProviderResult.IN_FLIGHT to "目录提供方仍未退出上次读取；暂不重复读取"
+                        is SecurityException->ProviderResult.GRANT to "读取权限失效，请重新授权"
+                        is java.io.FileNotFoundException->ProviderResult.MISSING to "找不到目录，请重新选择"
+                        else->ProviderResult.ERROR to "目录暂不可读，请检查位置或重新授权"
+                    }
+                    ScanReading(f,null,message,state=state)
+                }
+                measured.copy(millis=android.os.SystemClock.elapsedRealtime()-entered).also{r->
+                    if(measure)android.util.Log.i("TXPipeline","$cycle 提供方 "+origin.title+" "+r.state.label+
+                        " · "+r.millis+"ms"+(r.result?.let{" · 可读录音 "+it.files.size}?: ""))
                 }
             }
         },finish={out->safely{
+            var summary="未提交清单"
             try{
                 expireBackground()
                 when{
-                    !active()->reportRefresh(false,"请回到应用后再扫描。")
+                    !active()->{summary="会话已停止；未提交清单";reportRefresh(false,"请回到应用后再扫描。")}
                     folderGeneration!=generation->{
+                        summary="目录已切换；旧结果未提交"
                         if(returnedNow)returnScanPending=true
+                        if(reopenedNow)reopenScanPending=true
                         scan()
                     }
                     else->{
-                        completeScan(out.getOrThrow(),returnedNow,behind,label,dark)
+                        val readings=out.getOrThrow()
+                        completeScan(readings,returnedNow,reopenedNow,behind,label,dark,scanBegan)
+                        summary=readings.entries.joinToString("；"){(o,r)->
+                            o.title+r.state.label+" "+r.millis+"ms"+(r.result?.let{" / "+it.files.size+" 条"}?: "")
+                        }
                         if(refreshReplies.isNotEmpty())reportRefresh(false,folders.keys.joinToString("\n\n"){o->
                             o.title+"："+(errors[o]?:sourceDetails[o]?:"尚未完成，请重试")
                         })
-                        if(returnScanPending)scan()
+                        if(returnScanPending)scan(kick=ScanKick.RETURN)
                     }
                 }
             }catch(e:Exception){
                 if(backgroundToken!=null)finishBackground()
                 reportRefresh(false,"扫描未完成。请检查录音目录权限或稍后重试。")
                 throw e
+            }finally{
+                if(measure)diary.scanFinished(cycle,"$cycle 请求@$requested 开始@"+started.get()+" 结束@"+System.currentTimeMillis()+
+                    " "+kick.label+" "+executionPoint().trace+" · "+summary)
+                if(session!=null&&pendingHint!=null)requestHint(requireNotNull(pendingHint))
             }
         }})
     }
-    private fun completeScan(reads:Map<Origin,ScanReading>,returned:Boolean,behind:Boolean,label:String,dark:Boolean){
+
+    private fun completeScan(reads:Map<Origin,ScanReading>,returned:Boolean,reopened:Boolean,behind:Boolean,label:String,dark:Boolean,
+                             scanBegan:ExecutionPoint){
         if(!indexed)syncIndex()
         val scanned=mutableSetOf<Origin>()
         val before=catalog.snapshot()
@@ -594,34 +877,39 @@ class Watch private constructor(private val ctx:Context) {
                 if(errors[o]!=reason)diary.log(o.title+" · "+reason)
                 errors[o]=reason;continue
             }
-            catalog.observe(o,result.files,reading.capturedAt)
+            catalog.observe(o,result.files,reading.capturedAt,reopened=reopened&&!behind)
             sourceDetails[o]=result.description()
             errors.remove(o)
             times[o]=reading.capturedAt;scanned.add(o)
         }
         val after=catalog.snapshot().items
+        val near=System.currentTimeMillis()+6000
+        awaitingStability=after.any{it.origin in scanned&&it.stage==Stage.SETTLING&&!it.manual&&!it.file.partial&&it.file.size>0&&it.retryAt<=near}
         if(after.size!=previous||after.indices.any{after[it].id!=before.items[it].id}){
             val seen=before.items.map{it.id}.toHashSet()
             index.discovered(after.filter{it.id !in seen},System.currentTimeMillis())
         }
         val oldStages=before.items.associate{it.id to it.stage}
-        val priorRecovery=recovery.size
+        val inspected=executionPoint()
+        val discoveryPoint=inspected.copy(stable=inspected.stable&&inspected==scanBegan)
         for(t in after){
             if(t.id !in oldStages && t.stage==Stage.SETTLING){
-                audit(t,"扫描发现")
-                if(returned&&!behind)recovery.add(t.id)
+                rememberDiscovery(t.id,TimedPoint(reads[t.origin]?.capturedAt?:System.currentTimeMillis(),discoveryPoint))
+                audit(t,"扫描发现",discoveryPoint)
+                audit(t,when{
+                    t.file.partial->"等待稳定：提供方正在写入"
+                    t.file.size==0L->"等待稳定：当前空文件"
+                    t.file.size<0L->"等待稳定：未报告文件大小"
+                    else->"等待稳定：需要再次核对文件"
+                },discoveryPoint)
             }
             if(t.stage==Stage.QUEUED&&oldStages[t.id]!=Stage.QUEUED)audit(t,"入队")
-        }
-        if(priorRecovery!=recovery.size||recovery.isNotEmpty()){
-            val changed=recovery.retainAll(after.filter{!it.manual&&it.stage in listOf(Stage.RUNNING,Stage.SETTLING,Stage.QUEUED)}.map{it.id}.toSet())
-            if(changed||priorRecovery!=recovery.size)saveRecovery()
         }
         if(enabled>0&&scanned.size==enabled){
             lastScan=System.currentTimeMillis();diary.mark("scan",lastScan)
             val diff=catalog.snapshot().items.size-previous
             val delta=if(diff==0)"" else " · 清单变化 "+diff
-            if(behind&&foreground==null){
+            if(behind&&!userFront()){
                 val first=diary.background==0L || (dark&&diary.locked==0L)
                 if(first||diff!=0||lastScan-diary.background>=60000||backgroundToken!=null)
                     diary.log(label+"扫描成功"+delta)
@@ -634,7 +922,7 @@ class Watch private constructor(private val ctx:Context) {
         val allow=historyWait()==null
         if(currentManual&&!allow)interrupted=current
         if(active()&&current==null){
-            val job=catalog.claim(scanned,allow,allowShared=foreground!=null)
+            val job=catalog.claim(scanned,allow,allowShared=userFront())
             if(job!=null)start(job)
             else if(backgroundToken!=null&&catalog.snapshot().items.none{
                 it.origin in scanned && it.stage==Stage.SETTLING && (!it.manual||allow) &&
@@ -643,17 +931,22 @@ class Watch private constructor(private val ctx:Context) {
         publish()
     }
     private fun start(job:Item){
-        audit(job,"开始转写")
+        audit(job,"认领任务")
+        val observation=discovered[job.id]
         current=job.id;currentManual=job.manual;cancelId=null;interrupted=null
         progress=if(job.shared)"等待本机转写引擎" else "准备中"
         asr.execute{
             var text:String?=null
             var failure=""
             var retry=false
+            var began:ExecutionPoint?=null
+            var analyzed:ExecutionPoint?=null
+            var beganAt=0L
+            var analyzedAt=0L
             try{
                 val source=checkNotNull(audioUri(job)){"导入副本不存在，请重新分享"}
                 fun checkSource(){
-                    if(job.shared)check(shares.committed(job.file.uri)?.same(job.file)==true){"导入副本不存在，请重新分享"}
+                    if(job.shared)check(audioStore(job.file.uri).committed(job.file.uri)?.same(job.file)==true){"导入副本不存在，请重新分享"}
                     else check(Trees.matches(ctx,job.file)){"录音已变化，请重新扫描"}
                 }
                 checkSource()
@@ -662,9 +955,12 @@ class Watch private constructor(private val ctx:Context) {
                 val result=LocalEngine.run(ctx,source,job.origin.people,0){p,s->
                     val keep=cancelId!=job.id&&interrupted!=job.id
                     if(keep){
-                        if(job.shared&&!engineStarted){
+                        if(!engineStarted){
                             engineStarted=true
-                            android.util.Log.i("TXShare","本机引擎已启动 "+job.id.take(8))
+                            val point=executionPoint()
+                            began=point;beganAt=System.currentTimeMillis()
+                            audit(job,"开始转写",point)
+                            if(job.shared)android.util.Log.i("TXShare","本机引擎已启动 "+job.id.take(8))
                         }
                         if(job.shared&&!recognizing&&s=="准备识别"){
                             recognizing=true
@@ -677,6 +973,7 @@ class Watch private constructor(private val ctx:Context) {
                 checkSource()
                 check(result.getJSONArray("turns").length()>0){"未识别到语音"}
                 text=result.toString()
+                analyzed=executionPoint();analyzedAt=System.currentTimeMillis()
             }catch(e:Exception){
                 retry=e is java.io.IOException || e is SecurityException
                 failure=if(e is SecurityException)"读取权限失效" else e.message?.take(90)?:"无法处理此录音"
@@ -697,14 +994,25 @@ class Watch private constructor(private val ctx:Context) {
                 if(finalStage==Stage.DONE){
                     val now=System.currentTimeMillis()
                     diary.mark("done",now)
-                    val back=recovery.remove(job.id)&&!job.manual
-                    if(back){diary.mark("recovered",now);saveRecovery()}
-                    audit(job,if(back)"重开补转完成" else "转写完成")
+                    val committed=executionPoint()
+                    val classification=completionKind(job.recoveryMark,began,analyzed,committed,observation?.sample)
+                    val event=when(classification){
+                        CompletionKind.LOCKED_CONTINUOUS->{diary.mark("lockedContinuous",now);"转写完成"}
+                        CompletionKind.LOCKED_PERIODIC->{diary.mark("lockedPeriodic",now);"转写完成"}
+                        CompletionKind.REOPENED->{diary.mark("recovered",now);"重开补转完成"}
+                        CompletionKind.RECOVERED_BACKGROUND->{diary.mark("recoveredBackground",now);"中断任务恢复完成"}
+                        CompletionKind.SCREEN_UNVERIFIED->"跨状态完成（未验证为锁屏）"
+                        CompletionKind.NORMAL->"转写完成"
+                    }
+                    diary.saveEvidence(EvidenceTrace(evidenceToken(job.file.name,job.id),observation?.at?:0L,observation?.sample,
+                        beganAt,began,analyzedAt,analyzed,now,committed,classification))
+                    audit(job,event,committed)
                 }
+                if(finalStage==Stage.DONE||finalStage==Stage.REMOVED||finalStage==null)discovered.remove(job.id)
                 diary.log((if(active())trace() else "已离开")+" · "+job.sourceLabel+" · "+(finalStage?.label?:"文件变化"))
                 if(text!=null&&catalog.snapshot().items.any{it.id==job.id&&it.stage==Stage.DONE})update(job.id,JSONObject(text))
                 publish()
-                if(active()){kickShared();scan()}
+                if(active()){kickShared();scan(kick=ScanKick.AFTER)}
             }
         }
     }

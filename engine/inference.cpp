@@ -1,9 +1,43 @@
 #include "core.hpp"
+#include <mutex>
+#include <chrono>
 #include "call_quality.hpp"
 #include <sherpa-onnx/c-api/c-api.h>
 namespace tx {
 #define HANDLE(name,create,destroy) unique_ptr<remove_pointer_t<decltype(create)>,decltype(&destroy)> name((create),destroy)
+namespace {
+using Recognizer=const SherpaOnnxOfflineRecognizer*;
+using Clock=std::chrono::steady_clock;
+struct ModelSlot {
+ mutex guard;
+ Recognizer idle=nullptr;
+ string model;
+ Clock::time_point stamp{};
+ Recognizer take(const string& requested) {
+   Recognizer old=nullptr;bool matches=false;
+   {
+     lock_guard<mutex> lock(guard);
+     swap(old,idle);
+     matches=requested==model && Clock::now()-stamp<std::chrono::seconds(9);
+   }
+   if(matches)return old;
+   if(old)SherpaOnnxDestroyOfflineRecognizer(old);
+   return nullptr;
+ }
+ void store(Recognizer item,const string& path){
+   {
+     lock_guard<mutex> lock(guard);
+     model=path;stamp=Clock::now();
+     swap(item,idle);
+   }
+   if(item)SherpaOnnxDestroyOfflineRecognizer(item);
+ }
+};
+ModelSlot cached;
+}
+void releaseIdleAsr(){cached.store(nullptr,"");}
 struct Engine {
+ bool reused=false;
  const SherpaOnnxOfflineRecognizer *asr=nullptr;
  const SherpaOnnxVoiceActivityDetector *vad=nullptr;
  const SherpaOnnxOfflineSpeakerDiarization *diar=nullptr;
@@ -17,7 +51,11 @@ struct Engine {
   else c.model_config.sense_voice={model.c_str(),"zh",1};
   c.model_config.tokens=tokens.c_str(); c.model_config.num_threads=3;
   c.model_config.provider="cpu";c.decoding_method="greedy_search";
-  asr=SherpaOnnxCreateOfflineRecognizer(&c);
+#ifdef __ANDROID__
+  asr=cached.take(root);
+  reused=asr!=nullptr;
+#endif
+  if(!asr)asr=SherpaOnnxCreateOfflineRecognizer(&c);
   if(!asr)throw runtime_error("语音模型加载失败");
   SherpaOnnxVadModelConfig v{};
   v.sample_rate=rate;v.num_threads=1;v.provider="cpu";
@@ -120,7 +158,7 @@ struct Audio {
    }
    return x;
  }
- string route(int mode){
+ string route(int mode,Engine& engine,bool& recovered){
    if(ch==1)return "mono";
    Stereo stats;
    for(int a=0;a<ms;a+=12000){
@@ -128,13 +166,31 @@ struct Audio {
      auto x=read(a,b,0),y=read(a,b,1);
      int n=x.size();for(int i=0;i<n;i+=3200)stats.add(x.data()+i,y.data()+i,min(3200,n-i));
    }
-   return stats.route(mode);
+   const string normal=stats.route(mode);
+   if(normal=="separate")return normal;
+   const int side=stats.quietProbe(mode);
+   if(side<0)return normal;
+   // Inspect only a bounded interval. VAD must confirm the quiet lane while
+   // the other lane is actually quiet. Never infer a speaker from gain alone.
+   const auto& run=stats.solo[side];
+   const int from=max(0,run.bestStart-360),to=min(ms,run.bestStart+min(run.best,6000)+360);
+   auto probe=read(from,to,side);
+   float peak=0;
+   for(float sample:probe)peak=max(peak,abs(sample));
+   if(peak<.0009f)return normal;
+   for(float& sample:probe)sample*=min(64.f,.8f/peak);
+   int voiced=0;
+   for(auto v:engine.speech(probe))
+     voiced+=max(0,min(run.bestStart+run.best,from+v.b)-max(run.bestStart,from+v.a));
+   if(voiced<420)return normal;
+   recovered=true;
+   return "separate";
  }
 };
-static int normalize(vector<float>& x){
+static int normalize(vector<float>& x,bool recovered=false){
  float peak=0;for(float v:x)peak=max(peak,abs(v));
  if(peak<.00015f)return 0;
- float gain=min(12.f,.88f/peak);
+ float gain=min(recovered?64.f:12.f,.88f/peak);
  for(float&v:x)v*=gain;
  return 1;
 }
@@ -236,9 +292,10 @@ static void detectOverlap(Result &out){
 }
 Result run(const string& dir,const string& path,int channels,int people,int mode,Progress progress){
  if(people<0||people>8||mode<0||mode>2)throw runtime_error("参数错误");
- Audio src(path,channels);Result out;out.ms=src.ms;out.channels=channels;out.route=src.route(mode==0 && (people==1||people>2)?2:mode);
- bool split=out.route=="separate";int tracks=split?2:1;
+ Audio src(path,channels);Result out;out.ms=src.ms;out.channels=channels;
  progress(1,"加载本地模型");Engine e(dir);
+ out.route=src.route(mode==0 && (people==1||people>2)?2:mode,e,out.quietLaneRecovered);
+ bool split=out.route=="separate";int tracks=split?2:1;
  Identity identity;int nextLabel=0;map<int,int> ids;
  // In separate mode the channel is the stable identity. In mixed mode, an
  // independent diarization pass never edits or removes recognized text.
@@ -269,7 +326,7 @@ Result run(const string& dir,const string& path,int channels,int people,int mode
           if(quietCopy(x.data()+i,y.data()+i,end-i))fill(x.begin()+i,x.begin()+end,0.f);
        }
      }
-     if(!normalize(x)){start=stop;continue;}
+     if(!normalize(x,out.quietLaneRecovered)){start=stop;continue;}
      report(2,"检测人声");auto speech=e.speech(x);
      report(10,split?"分声道转写":"转写连续语音");vector<Word> words;
      transcribe(e,x,speech,out,words,lo,split?channel:-1,start-lo,stop-lo,[&](int p){report(p,split?"分声道转写":"转写连续语音");});
@@ -352,6 +409,13 @@ Result run(const string& dir,const string& path,int channels,int people,int mode
    else merged.push_back(v);
  }
  out.review.swap(merged);
- progress(100,"整理对话");return out;
+ progress(100,"整理对话");
+#ifdef __ANDROID__
+ // Never cache a cancelled or failed decode. The Kotlin owner retires this
+ // slot promptly on idle/memory pressure. No streaming state is reused.
+ out.asrReused=e.reused;
+ cached.store(e.asr,e.root);e.asr=nullptr;
+#endif
+ return out;
 }
 }

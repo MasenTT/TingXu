@@ -2,6 +2,9 @@
 #include "resample.hpp"
 #include <jni.h>
 using namespace std;
+extern "C" JNIEXPORT void JNICALL Java_cn_tingxu_lab_Native_releaseIdleModel(JNIEnv*,jobject){
+ tx::releaseIdleAsr();
+}
 static string path(JNIEnv* env,jstring name){
  const char *p=env->GetStringUTFChars(name,nullptr);
  if(!p)throw runtime_error("path");

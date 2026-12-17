@@ -107,7 +107,10 @@ class LibraryIndex(root:File){
     fun search(q:String):Map<String,String>{
         val hits=hashMapOf<String,String>()
         if(q.isEmpty())return hits
-        db.rawQuery("SELECT id,substr(body,max(1,instr(lower(body),lower(?))-13),70) FROM recordings WHERE instr(lower(body),lower(?))>0",arrayOf(q,q)).use{c->
+        // SQLite lower() folds ASCII only. Never materialize a second copy of
+        // each long Chinese transcript if case folding cannot change the match.
+        val pos=if(q.any{it in 'a'..'z'||it in 'A'..'Z'})"instr(lower(body),lower(?))" else "instr(body,?)"
+        db.rawQuery("SELECT id,substr(body,max(1,$pos-13),70) FROM recordings WHERE $pos>0",arrayOf(q,q)).use{c->
             while(c.moveToNext())hits[c.getString(0)]=c.getString(1)
         }
         return hits

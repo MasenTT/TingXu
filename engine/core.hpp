@@ -17,17 +17,42 @@ constexpr int rate=16000;
 struct Span { int a,b,s=0; };
 struct Word { int t,s; string str; };
 struct Turn { int a,b,s; string text; };
+// Evidence of a quiet but independent lane, not just a low total energy.
+// Require a contiguous run so that isolated clicks and short echo tails do
+// not turn a single-channel recording into a made-up second participant.
+struct SoloRun {
+  int start=0,run=0,best=0,bestStart=0;
+  void add(bool own,int at,int duration){
+    if(!own){run=0;return;}
+    if(!run)start=at;
+    run+=duration;
+    if(run>best){best=run;bestStart=start;}
+  }
+};
 struct Stereo {
+  SoloRun solo[2];
+  int elapsed=0;
   int l=0,r=0,active=0;
   double xx=0,yy=0,xy=0;
   void add(const float *x,const float *y,int n) {
     double a=0,b=0;
     for(int i=0;i<n;i++){a+=x[i]*x[i]; b+=y[i]*y[i];xy+=x[i]*y[i];}
     xx+=a;yy+=b;
+    const int ms=n/16;
+    // ≈ -71 dBFS. This is a *probe* criterion, never sufficient to split.
+    solo[0].add(a>n*8e-8 && a>20*b,elapsed,ms);
+    solo[1].add(b>n*8e-8 && b>20*a,elapsed,ms);
+    elapsed+=ms;
     if(max(a,b)<n*0.000022) return;
     active++; l+=a>8*b; r+=b>8*a;
   }
   double corr()const{return xy/sqrt(max(1e-14,xx*yy));}
+  int quietProbe(int mode)const{
+    if(mode!=0 || abs(corr())>=.42 || min(xx,yy)>.05*max(xx,yy))return -1;
+    int side=xx<yy?0:1;
+    if(solo[side].best<600 || solo[1-side].best<600)return -1;
+    return side;
+  }
   string route(int mode)const{
     if (mode==1) return "separate";
     if (mode==0 && abs(corr())<.55 && l>=3 && r>=3 && (l+r)>.46*active) return "separate";
@@ -139,12 +164,14 @@ struct Result{
  int ms=0,channels=0,retries=0,approx=0;
  string route;
  int channelSpeaker[2]={0,1};
- bool imbalanced=false;int restored=0;
+ bool imbalanced=false,quietLaneRecovered=false,asrReused=false;int restored=0;
  vector<Word> words;
  vector<Span> voices,review,overlap;
  vector<Turn> turns;
  string json()const{
   ostringstream o;o<<"{\"durationMs\":"<<ms<<",\"channels\":"<<channels<<",\"route\":"<<quotedText(route)
+   <<",\"asrReused\":"<<(asrReused?"true":"false")
+   <<",\"quietLaneRecovered\":"<<(quietLaneRecovered?"true":"false")
    <<",\"speakerImbalance\":"<<(imbalanced?"true":"false")<<",\"modelPunctuatedTurns\":"<<restored
    <<",\"retries\":"<<retries<<",\"approximateWindows\":"<<approx<<",\"raw\":";
   if(route=="separate"){
@@ -170,6 +197,8 @@ struct Result{
   return o.str()+"]}";
  }
 };
+// Only the model is retained; no streams, VAD, diarization or speaker profiles.
+void releaseIdleAsr();
 using Progress=function<void(int,const string&)>;
 Result run(const string &models,const string &pcm,int channels,int people,int mode,Progress progress);
 }

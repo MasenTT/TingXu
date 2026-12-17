@@ -1,0 +1,8 @@
+# 0.5.11 离线回归（仅隔离模拟器）
+
+1. 构建应用后，用 `python3 tests/review511/fixtures.py` 在 Mac 上的本地系统语音合成测试语句；依赖系统中文语音和 ffmpeg。语音包版本或硬件变化可能导致样本略有不同。请在前后版本间固定同一批 WAV，不要重新合成作为后测。用 `bash tests/review511/check.sh` 检查查找、筛选、时间标记与分页；`bash build-mac.sh && python3 tests/review511/quiet_guard.py` 运行静音、噪声、回声和左右交换守护。C++ 单元测试：`clang++ -std=c++17 -Iengine tests/review511/quiet.cpp -o build/quiet && build/quiet`。
+2. `bash tests/review511/build.sh` 生成独立的 `build/qa511/Bench.apk`（测试签名，非产品）。同一试验中的 510 和 511 应使用相同的试验助手版本和同一份合成文件。专用 Google APIs arm64 API 34、4 核、3072MB、1080×2400 / 420dpi；模拟器名 TxReview511，测试 ADB 服务端口 5134，模拟器 5624。使用无麦克风、无摄像头、无网络转发的临时模拟器，确认飞行模式和零默认连接，仅安装待测应用与测试包。使用 `adb -P 5134 -s emulator-5624 install --no-incremental -r -t build/qa511/Bench.apk`；不接真机，不要把测试安装到有个人数据的设备。
+3. 在 510 上先执行一次 seed，生成 600 段合成稿（60 分钟时间轴，非实录）；再执行 ui、synthetic。覆盖安装 511，重跑 ui、synthetic；retire 只在 511 上执行，启动后需允许一次约 9 秒的空闲期。每个任务的命令形如 `adb -P 5134 -s emulator-5624 shell am instrument -w -r -e task ui cn.tingxu.lab.qa511/.Bench`。任务运行成功必须有目标版本、QA PASS 以及正常结果码。
+4. ui 每版丢弃首轮，再测 12 次。动作起点为真实输入控件设置值或记录卡点击，终点为目标文字控件已加入视图且进入绘制回调，含防抖，不含物理屏幕扫描及手指键入。synthetic 先用相同短样本准备模型，再按固定顺序跑 9 例 × 3 遍。识别耗时取应用内部 elapsedMs，包含解码和本地推理，不含点选、排队、存盘和人工核对。每个样本对照第一次识别，其他遍仅核验重复性和耗时，不扩充样本量。UI 性能脚本在首页做全文检索，从搜索结果打开指定记录；不把搜索框的刷新速度当作篇内查找性能。
+5. 归档包含 ui510/511.log、synthetic510/511.log 和 metrics.json。汇总：在项目根目录执行 `python3 tests/review511/metrics.py <证据目录>`，优先读取证据包内 references/ 的九份参考稿，或从 build/fixtures/ 读取。字错率按时间顺序拼接识别单元，只保留中文常用汉字、英文及数字，计算编辑距离 / 参考字数。说话人、整句遗漏以各合成句参考时间区间和相邻间隔中点为界，整句无识别单元算漏句；输出字符过半属于该句真实说话人才计正确。该指标不是 DER。仓库的测量工具只用于合成语音。
+6. 正常入口走查使用 `flow.py`：先把生成的 quote-quiet.wav 作为 Review-511.wav 放入模拟器 Downloads，然后在听叙首页执行 `python3 tests/review511/flow.py import 'see:开始转写' 'tap:开始转写' 'see:保存到录音页'`。更多操作可按证据中的 flow.log 对照。测试环境没有通过实体扬声器播放或采集声音。

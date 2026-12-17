@@ -46,7 +46,8 @@ data class Item(val id:String,val origin:Origin,val file:AudioFile,val stage:Sta
                 val note:String="",val present:Boolean=true,
                 val manual:Boolean=false,val failures:Int=0,val retryAt:Long=0,val standalone:Boolean=false){
     val shared=standalone&&SharedRecordings.digest(file.uri)!=null
-    val sourceLabel get()=when{shared->"分享导入";standalone->"手动导入";else->origin.title}
+    internal val recoveryMark get()=RecoveryMark.from(note)
+    val sourceLabel get()=when{shared&&file.uri.startsWith(SharedRecordings.MIC_PREFIX)->"应用内录音";shared->"分享导入";standalone->"手动导入";else->origin.title}
 }
 data class Snapshot(val folders:Map<Origin,Folder>,val items:List<Item>)
 
@@ -106,6 +107,8 @@ class Catalog(private val root:File) {
         }finally{tmp.delete()}
     }
     private var dirty=false
+    internal var restoredResults=0
+        private set
     init {
         check(root.isDirectory||root.mkdirs()){"无法创建本地任务目录"}
         if(db.exists())DataInputStream(db.inputStream().buffered()).use{d->
@@ -121,9 +124,13 @@ class Catalog(private val root:File) {
                 val base=Item(id,source,f,stage,d.readLong(),d.readUTF(),d.readBoolean())
                 val item=if(version==0x54583031)base else base.copy(manual=d.readBoolean(),failures=d.readInt(),retryAt=d.readLong(),standalone=version>=0x54583033&&d.readBoolean())
                 items[id]=when {
-                    stage==Stage.RUNNING && result(id).isFile -> item.copy(stage=Stage.DONE)
-                    stage==Stage.RUNNING&&item.shared -> item.copy(stage=Stage.QUEUED,note="中断后继续转写")
-                    stage==Stage.RUNNING -> item.copy(stage=Stage.SETTLING,since=0,note="中断后重新检查")
+                    stage==Stage.RUNNING&&result(id).isFile -> {
+                        restoredResults++;item.copy(stage=Stage.DONE,note=RecoveryMark.RESULT.note())
+                    }
+                    stage==Stage.RUNNING&&item.shared -> item.copy(stage=Stage.QUEUED,note=RecoveryMark.CONTINUE.note())
+                    stage==Stage.RUNNING -> item.copy(stage=Stage.SETTLING,since=0,note=RecoveryMark.CONTINUE.note("重新检查原录音"))
+                    !item.manual&&stage in listOf(Stage.SETTLING,Stage.QUEUED)&&item.recoveryMark==RecoveryMark.NONE ->
+                        item.copy(note=RecoveryMark.CONTINUE.note(item.note))
                     stage==Stage.DONE && !result(id).isFile -> item.copy(stage=Stage.FAILED,note="本地结果缺失")
                     else -> item
                 }
@@ -239,7 +246,7 @@ class Catalog(private val root:File) {
         if(f==null)folders.remove(o) else folders[o]=f.copy(baseline=true)
     }
     // A successful first listing is the baseline. A provider may preserve old mtimes on copied files.
-    fun observe(o:Origin,files:List<AudioFile>,now:Long)=commit{
+    fun observe(o:Origin,files:List<AudioFile>,now:Long,reopened:Boolean=false)=commit{
         val folder=folders[o]?:return@commit
         if(!folder.enabled)return@commit
         val byUri=files.associateBy{it.uri}
@@ -252,7 +259,7 @@ class Catalog(private val root:File) {
                     Stage.RUNNING -> items[id]=t.copy(present=false)
                     Stage.QUEUED,Stage.SETTLING -> if(f!=null){
                         // A growing revision must not lose its history/charging gate.
-                        items[id]=t.copy(file=f,stage=Stage.SETTLING,since=now,note="",retryAt=0)
+                        items[id]=t.copy(file=f,stage=Stage.SETTLING,since=now,note=t.recoveryMark.note(),retryAt=0)
                         existing.add(f.uri)
                     }else items.remove(id)
                     else -> if(f!=null && (t.stage==Stage.HISTORY||t.stage==Stage.SKIPPED)){
@@ -271,15 +278,16 @@ class Catalog(private val root:File) {
                 else -> t.stage
             }
             items[id]=t.copy(file=f,present=true,stage=stage,
-                note=if(stage==Stage.FAILED&&f.size<0)"目录未提供文件大小，请使用单条导入" else t.note,
+                note=if(stage==Stage.FAILED&&f.size<0)t.recoveryMark.note("目录未提供文件大小，请使用单条导入") else t.note,
                 since=if(stage==Stage.SETTLING&&(f.partial||t.file.partial||t.since<=0||now<t.since))now else t.since)
         }
         for(f in byUri.values.sortedBy{it.modified})if(f.uri !in existing){
             val id=UUID.randomUUID().toString()
             val ambiguous=o==Origin.WECHAT && folder.name.equals("app_rec",true) &&
                 listOf("微信","wechat","weixin","com.tencent.mm").none{f.name.contains(it,true)}
-            items[id]=Item(id,o,f,if(folder.baseline||ambiguous)Stage.HISTORY else Stage.SETTLING,now,
-                note=if(ambiguous)"来源待确认，请核对后补转" else "")
+            val historical=folder.baseline||ambiguous
+            items[id]=Item(id,o,f,if(historical)Stage.HISTORY else Stage.SETTLING,now,
+                note=when{ambiguous->"来源待确认，请核对后补转";reopened&&!historical->RecoveryMark.REOPEN.note();else->""})
         }
         folders[o]=folder.copy(baseline=false)
     }
@@ -302,7 +310,7 @@ class Catalog(private val root:File) {
             it.stage==Stage.QUEUED&&it.present&&it.retryAt<=now&&
                 if(it.shared)allowShared else (it.origin in scanned&&folders[it.origin]?.enabled==true&&(!it.manual||allowManual))
         }.minWithOrNull(compareBy<Item>({it.manual},{it.since}))?:return null
-        val job=t.copy(stage=Stage.RUNNING,note="")
+        val job=t.copy(stage=Stage.RUNNING,note=t.recoveryMark.note())
         commit{items[t.id]=job}
         return job
     }
@@ -313,7 +321,7 @@ class Catalog(private val root:File) {
         val tries=t.failures+if(retry)1 else 0
         val delay=if(!retry)0L else if(tries==1)30000L else 120000L
         items[id]=t.copy(stage=when{tries>2->Stage.FAILED;t.shared->Stage.QUEUED;else->Stage.SETTLING},
-            since=now,note=reason,failures=tries,retryAt=now+delay)
+            since=now,note=t.recoveryMark.note(reason),failures=tries,retryAt=now+delay)
     }
     fun cancelBatch()=commit{
         for((id,t) in items.toMap())if(t.manual && t.stage in listOf(Stage.SETTLING,Stage.QUEUED))
@@ -324,6 +332,7 @@ class Catalog(private val root:File) {
         if(t.stage!=Stage.RUNNING && !(cancel&&t.stage in listOf(Stage.SETTLING,Stage.QUEUED)))return@commit
         if(!t.present){items.remove(id);return@commit}
         if(!cancel&&text!=null)write(result(id)){it.write(text.toByteArray())}
-        items[id]=t.copy(stage=when{cancel->Stage.SKIPPED;text!=null->Stage.DONE;else->Stage.FAILED},note=note)
+        items[id]=t.copy(stage=when{cancel->Stage.SKIPPED;text!=null->Stage.DONE;else->Stage.FAILED},
+            note=if(cancel)note else t.recoveryMark.note(note))
     }
 }
